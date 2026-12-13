@@ -1,0 +1,288 @@
+mod ics;
+
+import ( std.io, std.time )
+
+/**
+ * The DURATION value (RFC 5545, 3.3.6) as text and as a std.time duration: `P15DT5H0M20S`, `P7W`, `-P1DT5H`,
+ * `PT30M`. Weeks are read (a week is seven days) but written as days, as icalendar does; years and months do not
+ * exist in this value type.
+ *
+ *     durations.parse("PT1H0M22S")                      // 1h 22s
+ *     durations.to_ical(duration.of_hours(26))           // "P1DT2H"
+ *     durations.to_ical(duration.of_minutes(-300))       // "-PT5H"
+ *
+ * Everything is static.
+ */
+class durations {
+    /** the duration of a DURATION text. Throws ics_exception for any other text (also "P1D" followed by a line end). */
+    static def parse(text: string) : duration {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        i : _int64 = 0;
+        negative : bool = false;
+        if(i < n && (d[i] == '-' || d[i] == '+')) {
+            negative = d[i] == '-';
+            i++;
+        }
+        if(i >= n || d[i] != 'P') {
+            throw invalid(text);
+        }
+        i++;
+        total : decimal = 0;
+        in_time : bool = false;
+        // the units must come in this order, each at most once
+        stage : _int64 = 0;                 // 0 start, 1 W, 2 D, 3 T, 4 H, 5 M, 6 S
+        parts : _int64 = 0;
+        while(i < n) {
+            if(d[i] == 'T') {
+                if(in_time || stage > 2) { throw invalid(text); }
+                in_time = true;
+                stage = 3;
+                i++;
+                continue;
+            }
+            digits : _int64 = 0;
+            value : decimal = 0;
+            while(i < n && d[i] >= '0' && d[i] <= '9') {
+                value = value * 10 + (d[i] - '0');
+                digits++;
+                i++;
+            }
+            if(digits == 0 || i >= n) {
+                throw invalid(text);
+            }
+            if(digits > 15) {
+                throw new ics_exception("ics: impractical iCalendar duration: \"" + text + "\"");
+            }
+            unit : _int64 = d[i];
+            i++;
+            if(unit == 'W' && !in_time && stage < 1) { total += value * 7 * 86400; stage = 1; }
+            else if(unit == 'D' && !in_time && stage < 2) { total += value * 86400; stage = 2; }
+            else if(unit == 'H' && in_time && stage < 4) { total += value * 3600; stage = 4; }
+            else if(unit == 'M' && in_time && stage < 5) { total += value * 60; stage = 5; }
+            else if(unit == 'S' && in_time && stage < 6) { total += value; stage = 6; }
+            else { throw invalid(text); }
+            parts++;
+        }
+        if(parts == 0 || (in_time && stage == 3)) {
+            throw invalid(text);
+        }
+        if(total >= 9007199254740992.0) {
+            throw new ics_exception("ics: impractical iCalendar duration: \"" + text + "\"");
+        }
+        if(negative) {
+            total = 0 - total;
+        }
+        return duration.of_seconds(total);
+    }
+
+    private static def invalid(text: string) : ics_exception {
+        return new ics_exception("ics: invalid iCalendar duration: \"" + text + "\"");
+    }
+
+    /** true when `text` has the shape of a DURATION */
+    static def looks_like(text: string) : bool {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        if(n >= 2 && (d[0] == '-' || d[0] == '+')) {
+            return d[1] == 'P';
+        }
+        return n >= 1 && d[0] == 'P';
+    }
+
+    /**
+     * The text of a duration: a sign when negative, `P`, the whole days, then `T` and the hours, minutes and seconds
+     * that are not zero (the minutes are written when the hours and the seconds both are: `PT1H0M22S`); `P0D` for
+     * no time at all. The fraction of a second is dropped.
+     */
+    static def to_ical(value: duration) : string {
+        buf := new char_buffer(24);
+        total : _int64 = value.seconds();
+        if(value.nanos() > 0 && total < 0) {
+            total += 1;          // -0.5 s is stored as -1 s + 0.5 s: towards zero
+        }
+        if(total < 0) {
+            buf.append_char('-');
+            total = 0 - total;
+        }
+        days : _int64 = total / 86400;
+        rest : _int64 = total % 86400;
+        buf.append_char('P');
+        time := new char_buffer(16);
+        if(rest > 0) {
+            time.append_char('T');
+            hours : _int64 = rest / 3600;
+            minutes : _int64 = (rest % 3600) / 60;
+            seconds : _int64 = rest % 60;
+            if(hours > 0) {
+                time.append_int(hours).append_char('H');
+            }
+            if(minutes > 0 || (hours > 0 && seconds > 0)) {
+                time.append_int(minutes).append_char('M');
+            }
+            if(seconds > 0) {
+                time.append_int(seconds).append_char('S');
+            }
+        }
+        if(days == 0 && time.length() > 0) {
+            buf.append(time.build());
+            return buf.build();
+        }
+        buf.append_int(days).append_char('D');
+        buf.append(time.build());
+        return buf.build();
+    }
+}
+
+/**
+ * A PERIOD value (RFC 5545, 3.3.9): a start and either an end or a duration, `19970101T180000Z/19970102T070000Z`
+ * or `19970101T180000Z/PT5H30M`. The way it was given is kept (`by_duration`), and both views are available.
+ *
+ *     p := ics_period.parse("19970101T180000Z/PT5H30M");
+ *     p.start.to_string()          // "1997-01-01T18:00:00Z"
+ *     p.end().to_string()          // "1997-01-01T23:30:00Z"
+ *     p.to_ical()                  // "19970101T180000Z/PT5H30M"
+ *
+ * A start that is a DATE is read as its midnight (icalendar 7.3). A period whose end is not after its start is refused.
+ */
+class ics_period {
+    /** where the period starts */
+    start : ics_time;
+    private stop : ics_time;
+    private span : duration;
+    /** true when the period was given as start and duration, false as start and end */
+    by_duration : bool = false;
+
+    /** from `start` to `end` */
+    ics_period(start: ics_time, end: ics_time) {
+        self->start = start.as_date_time();
+        stop = end.as_date_time();
+        span = start.until(end);
+        by_duration = false;
+        if(!span.is_positive()) {
+            throw new ics_exception("ics: the start of a period must come before its end: " + start.to_string()!! + " / " + end.to_string()!!);
+        }
+    }
+
+    /** from `start` for `length` */
+    ics_period(start: ics_time, length: duration) {
+        self->start = start.as_date_time();
+        span = length;
+        stop = start.as_date_time().plus(length);
+        by_duration = true;
+        if(!length.is_positive()) {
+            throw new ics_exception("ics: the start of a period must come before its end: " + start.to_string()!! + " / " + durations.to_ical(length));
+        }
+    }
+
+    /** where the period ends (computed from the duration when it was given that way) */
+    def end() : ics_time { return stop; }
+
+    /** how long the period is */
+    def length() : duration { return span; }
+
+    /** reads `start/end` or `start/duration`; a TZID parameter of the property is `zone` (null for none) */
+    static def parse(text: string, zone: string?) : ics_period {
+        slash : _int64 = io_strings.index_of(text, '/');
+        if(slash < 0) {
+            throw new ics_exception("ics: expected period format, got: \"" + text + "\"");
+        }
+        first : string = text.substring(0, slash);
+        second : string = text.substring(slash + 1, text.size());
+        try {
+            start : ics_time = ics_time.parse(first, zone);
+            if(durations.looks_like(second)) {
+                return new ics_period(start, durations.parse(second));
+            }
+            return new ics_period(start, ics_time.parse(second, zone));
+        } catch(e: ics_exception) {
+            throw new ics_exception("ics: expected period format, got: \"" + text + "\": " + e.get_message());
+        } catch(e: date_time_exception) {
+            throw new ics_exception("ics: expected period format, got: \"" + text + "\": " + e.get_message());
+        }
+    }
+
+    /** reads `start/end` or `start/duration` without a zone */
+    static def parse(text: string) : ics_period {
+        return parse(text, null);
+    }
+
+    /** the value as the file writes it, the way it was given */
+    def to_ical() : string {
+        if(by_duration) {
+            return start.to_ical() + "/" + durations.to_ical(span);
+        }
+        return start.to_ical() + "/" + stop.to_ical();
+    }
+
+    override def to_string() : string? {
+        return start.to_string()!! + "/" + stop.to_string()!!;
+    }
+
+    /** true when the two periods share a moment */
+    def overlaps(other: ics_period) : bool {
+        if(start > other.start) {
+            return other.overlaps(self);
+        }
+        return start <= other.start && other.start < stop;
+    }
+}
+
+/**
+ * The UTC-OFFSET value (RFC 5545, 3.3.14): `+0200`, `-0500`, `+013007`, as a std.time zone_offset.
+ *
+ *     utc_offsets.parse("-0500").total_seconds()        // -18000
+ *     utc_offsets.to_ical(zone_offset.of_hours(2))      // "+0200"
+ *
+ * Everything is static.
+ */
+class utc_offsets {
+    /** reads `[+-]HHMM[SS]`; the sign may be left out. Throws ics_exception for anything else or hours above 23. */
+    static def parse(text: string) : zone_offset {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        i : _int64 = 0;
+        sign : _int64 = 1;
+        if(i < n && (d[i] == '+' || d[i] == '-')) {
+            if(d[i] == '-') { sign = 0 - 1; }
+            i++;
+        }
+        rest : _int64 = n - i;
+        if(!(rest == 4 || rest == 6)) {
+            throw new ics_exception("ics: expected utc offset format, got: \"" + text + "\"");
+        }
+        for(k : _int64 = i; k < n; k++) {
+            if(d[k] < '0' || d[k] > '9') {
+                throw new ics_exception("ics: expected utc offset format, got: \"" + text + "\"");
+            }
+        }
+        hours : _int64 = (d[i] - '0') * 10 + (d[i + 1] - '0');
+        minutes : _int64 = (d[i + 2] - '0') * 10 + (d[i + 3] - '0');
+        seconds : _int64 = 0;
+        if(rest == 6) {
+            seconds = (d[i + 4] - '0') * 10 + (d[i + 5] - '0');
+        }
+        if(hours > 23 || minutes > 59 || seconds > 59) {
+            throw new ics_exception("ics: offset must be less than 24 hours: \"" + text + "\"");
+        }
+        return zone_offset.of_total_seconds(sign * (hours * 3600 + minutes * 60 + seconds));
+    }
+
+    /** `+HHMM`, with `SS` when the seconds are not zero; UTC is `+0000` */
+    static def to_ical(offset: zone_offset) : string {
+        total : _int64 = offset.total_seconds();
+        buf := new char_buffer(8);
+        if(total < 0) {
+            buf.append_char('-');
+            total = 0 - total;
+        } else {
+            buf.append_char('+');
+        }
+        ics_time.put_padded(buf, total / 3600, 2);
+        ics_time.put_padded(buf, (total / 60) % 60, 2);
+        if(total % 60 != 0) {
+            ics_time.put_padded(buf, total % 60, 2);
+        }
+        return buf.build();
+    }
+}

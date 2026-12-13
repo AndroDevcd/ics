@@ -1,0 +1,330 @@
+mod ics;
+
+import ( std.io, std.time )
+
+/**
+ * A DATE or DATE-TIME value the way an iCalendar file has it (RFC 5545, 3.3.4 and 3.3.5). A file knows four
+ * shapes, and which one a value has matters when it is written back and when occurrences are counted:
+ *
+ *     19970714                       a DATE: a whole day, no time
+ *     19970714T123000                a floating DATE-TIME: a wall clock time wherever the reader is
+ *     19970714T123000Z               UTC: one moment on the time line
+ *     TZID=Europe/Vienna + 19970714T123000     a wall clock time in a named zone (the TZID parameter)
+ *
+ *     t := ics_time.parse("19970714T123000Z");          t.is_utc()        // true
+ *     t.date_time().to_string()                          // "1997-07-14T12:30:00"
+ *     t.to_ical()                                        // "19970714T123000Z"
+ *     ics_time.of_zone(date_time.of(2026, 1, 5, 9, 0), "Europe/Vienna").to_string()   // "2026-01-05T09:00:00[Europe/Vienna]"
+ *     ics_time.of(date.of(2026, 3, 1)).is_date()         // true
+ *
+ * The wall clock fields are a std.time date_time (a DATE is its midnight); `zone()` is the TZID text when there
+ * is one. To get a moment on the time line give the zone's rules: `to_instant(source)`, where a zone_source
+ * comes from the calendar the value was read from (ics_calendar.zone(tzid)); a floating value or a DATE is taken as
+ * UTC there. Two values compare by their wall clock (`<`, `==`): that is the comparison a recurrence needs, and
+ * the one RFC 5545 means for EXDATE against the occurrences of one event. Values are immutable.
+ *
+ * Java's analogue is the pair LocalDate / LocalDateTime / ZonedDateTime behind ical4j's DateProperty, Python's is
+ * icalendar's vDDDTypes (a date or a naive / aware datetime), Go's is a time.Time plus a "date only" flag.
+ */
+class ics_time {
+    /** the shape of a DATE value: a whole day */
+    static const date_only : _int64 = 0;
+    /** the shape of a DATE-TIME without zone and without Z */
+    static const floating : _int64 = 1;
+    /** the shape of a DATE-TIME ending in Z */
+    static const utc : _int64 = 2;
+    /** the shape of a DATE-TIME with a TZID parameter */
+    static const zoned : _int64 = 3;
+
+    private shape : _int64 = 1;
+    private wall : date_time = date.epoch.at_start_of_day();
+    private tzid : string = "";
+
+    private ics_time(shape: _int64, wall: date_time, tzid: string) {
+        self->shape = shape;
+        self->wall = wall;
+        self->tzid = tzid;
+    }
+
+    // ------------------------------------------------------------------ making one
+
+    /** the DATE `day` */
+    static def of(day: date) : ics_time {
+        return new ics_time(date_only, day.at_start_of_day(), "");
+    }
+
+    /** the floating DATE-TIME `wall` (no zone, no Z) */
+    static def of(wall: date_time) : ics_time {
+        return new ics_time(floating, wall, "");
+    }
+
+    /** the moment `at` as a UTC DATE-TIME (ending in Z) */
+    static def of(at: instant) : ics_time {
+        return new ics_time(utc, date_time.of_instant(at, zone_offset.utc), "");
+    }
+
+    /** the wall clock time of `at` in its zone (TZID = the zone's id); a zone that is only an offset becomes UTC */
+    static def of(at: zoned_date_time) : ics_time {
+        if(!at.zone().is_region()) {
+            return of(at.to_instant());
+        }
+        return new ics_time(zoned, at.to_date_time(), at.zone().id());
+    }
+
+    /** the moment `at` as a UTC DATE-TIME (an offset is not a zone a file can name) */
+    static def of(at: offset_date_time) : ics_time {
+        return of(at.to_instant());
+    }
+
+    /** the wall clock time `wall` read as UTC */
+    static def of_utc(wall: date_time) : ics_time {
+        return new ics_time(utc, wall, "");
+    }
+
+    /** the wall clock time `wall` in the zone named `zone` (the TZID as the file writes it: "Europe/Vienna", "Eastern Standard Time") */
+    static def of_zone(wall: date_time, zone: string) : ics_time {
+        if(zone == "" || zone == "UTC") {
+            return new ics_time(utc, wall, "");
+        }
+        return new ics_time(zoned, wall, zone);
+    }
+
+    // ------------------------------------------------------------------ text
+
+    /**
+     * Reads a DATE (`19970714`) or a DATE-TIME (`19970714T123000`, `19970714T123000Z`); the form with the zone in
+     * front of the value (`TZID=America/New_York:19980119T020000`, RFC 5545 3.3.5 form 3) is read too.
+     * Throws ics_exception for any other shape, also for a day that does not exist.
+     */
+    static def parse(text: string) : ics_time {
+        return parse(text, null);
+    }
+
+    /**
+     * Reads a value that came with a TZID parameter `zone` (null: none). A value ending in Z together with a
+     * zone is refused: RFC 5545 forbids the TZID parameter on UTC values.
+     */
+    static def parse(text: string, zone: string?) : ics_time {
+        value : string = text;
+        colon : _int64 = io_strings.last_index_of(value, ':');
+        if(colon >= 0 && value.starts_with("TZID=")) {
+            if(zone == null) {
+                zone = value.substring(5, colon);
+            }
+            value = value.substring(colon + 1, value.size());
+        }
+        d : _int8[] = value.data!!;
+        n : _int64 = sizeof(d);
+        if(n == 8 && all_digits(d, 0, 8)) {
+            if(zone != null && zone!! != "") {
+                // a DATE has no time of day to put in a zone: the zone is dropped, as icalendar does
+            }
+            return new ics_time(date_only, date.of(digits(d, 0, 4), digits(d, 4, 6), digits(d, 6, 8)).at_start_of_day(), "");
+        }
+        if(n >= 15 && d[8] == 'T' && all_digits(d, 0, 8) && all_digits(d, 9, 15)) {
+            wall : date_time = date_time.of(digits(d, 0, 4), digits(d, 4, 6), digits(d, 6, 8), digits(d, 9, 11), digits(d, 11, 13), digits(d, 13, 15));
+            if(n == 15) {
+                if(zone != null && zone!! != "") {
+                    return of_zone(wall, zone!!);
+                }
+                return new ics_time(floating, wall, "");
+            }
+            if(n == 16 && d[15] == 'Z') {
+                if(zone != null && zone!! != "" && zone!! != "UTC") {
+                    throw new ics_exception("ics: the UTC value \"" + text + "\" must not have a TZID parameter (" + zone!! + ")");
+                }
+                return new ics_time(utc, wall, "");
+            }
+        }
+        throw new ics_exception("ics: not a DATE or DATE-TIME: \"" + text + "\"");
+    }
+
+    /** true when `text` has the shape of a DATE or DATE-TIME (no check of the ranges) */
+    static def looks_like(text: string) : bool {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        if(n == 8) {
+            return all_digits(d, 0, 8);
+        }
+        if(n == 15 || (n == 16 && d[15] == 'Z')) {
+            return d[8] == 'T' && all_digits(d, 0, 8) && all_digits(d, 9, 15);
+        }
+        return false;
+    }
+
+    private static def all_digits(d: _int8[], from: _int64, to: _int64) : bool {
+        for(i : _int64 = from; i < to; i++) {
+            if(d[i] < '0' || d[i] > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static def digits(d: _int8[], from: _int64, to: _int64) : _int64 {
+        value : _int64 = 0;
+        for(i : _int64 = from; i < to; i++) {
+            value = value * 10 + (d[i] - '0');
+        }
+        return value;
+    }
+
+    /** the value as the file writes it: `19970714`, `19970714T123000` or `19970714T123000Z` (the TZID goes in the parameter) */
+    def to_ical() : string {
+        buf := new char_buffer(16);
+        put_padded(buf, wall.year(), 4);
+        put_padded(buf, wall.month_value(), 2);
+        put_padded(buf, wall.day(), 2);
+        if(shape == date_only) {
+            return buf.build();
+        }
+        buf.append_char('T');
+        put_padded(buf, wall.hour(), 2);
+        put_padded(buf, wall.minute(), 2);
+        put_padded(buf, wall.second(), 2);
+        if(shape == utc) {
+            buf.append_char('Z');
+        }
+        return buf.build();
+    }
+
+    /** `value` with at least `width` digits */
+    static def put_padded(buf: char_buffer, value: _int64, width: _int64) {
+        text : string = io_strings.int_to_string(value);
+        for(i : _int64 = text.size(); i < width; i++) {
+            buf.append_char('0');
+        }
+        buf.append(text);
+    }
+
+    /** ISO form: "1997-07-14" for a DATE, "1997-07-14T12:30:00" floating, with a "Z" for UTC, with "[Europe/Vienna]" for a zone */
+    override def to_string() : string? {
+        if(shape == date_only) {
+            return wall.to_date().to_string();
+        }
+        text : string = wall.to_string()!!;
+        if(shape == utc) {
+            return text + "Z";
+        }
+        if(shape == zoned) {
+            return text + "[" + tzid + "]";
+        }
+        return text;
+    }
+
+    // ------------------------------------------------------------------ reading
+
+    /** true for a DATE (a whole day) */
+    def is_date() : bool { return shape == date_only; }
+    /** true for a DATE-TIME without zone and without Z */
+    def is_floating() : bool { return shape == floating; }
+    /** true for a DATE-TIME in UTC */
+    def is_utc() : bool { return shape == utc; }
+    /** true for a DATE-TIME with a TZID */
+    def has_zone() : bool { return shape == zoned; }
+    /** the shape: date_only, floating, utc or zoned */
+    def kind() : _int64 { return shape; }
+
+    /** the TZID, or null when the value has none */
+    def zone() : string? {
+        if(shape == zoned) {
+            return tzid;
+        }
+        return null;
+    }
+
+    /** the wall clock fields (midnight for a DATE) */
+    def date_time() : date_time { return wall; }
+
+    /** the day */
+    def to_date() : date { return wall.to_date(); }
+
+    /**
+     * The moment on the time line. A UTC value is exact; a zoned value asks `zones` for its offset (the earlier
+     * offset at an overlap, the time moved forward in a gap); a floating value and a DATE are read as UTC, and so
+     * is a zone that `zones` does not know. `zones` may be null when the value is not zoned.
+     */
+    def to_instant(zones: zone_source?) : instant {
+        if(shape == zoned && zones != null) {
+            return zones!!.to_instant(wall);
+        }
+        return wall.to_instant(zone_offset.utc);
+    }
+
+    /** the wall clock as one number: epoch day * 86400 + the second of the day (what a recurrence computes with) */
+    def wall_seconds() : _int64 {
+        return wall.to_epoch_second(zone_offset.utc);
+    }
+
+    /** the value with the shape and zone of `like` at the wall clock `seconds` (see wall_seconds) */
+    static def of_wall_seconds(seconds: _int64, like: ics_time) : ics_time {
+        return new ics_time(like.shape, date_time.of_epoch_second(seconds, 0, zone_offset.utc), like.tzid);
+    }
+
+    /** the same shape and zone at another wall clock time */
+    def with_wall(at: date_time) : ics_time {
+        return new ics_time(shape, at, tzid);
+    }
+
+    /** this value as a DATE-TIME (a DATE becomes its floating midnight; the others are unchanged) */
+    def as_date_time() : ics_time {
+        if(shape == date_only) {
+            return new ics_time(floating, wall, "");
+        }
+        return self;
+    }
+
+    /** this value as a DATE */
+    def as_date() : ics_time {
+        return new ics_time(date_only, wall.truncated_to_days(), "");
+    }
+
+    /** this wall clock time in the zone `zone` (the fields stay) */
+    def in_zone(zone: string) : ics_time {
+        return of_zone(wall, zone);
+    }
+
+    // ------------------------------------------------------------------ arithmetic
+
+    /** `amount` later on the wall clock; a DATE stays a DATE when the amount is whole days */
+    def plus(amount: duration) : ics_time {
+        moved : date_time = wall.plus(amount);
+        if(shape == date_only && amount.seconds() % 86400 != 0) {
+            return new ics_time(floating, moved, "");
+        }
+        return new ics_time(shape, moved, tzid);
+    }
+
+    /** `amount` earlier on the wall clock */
+    def minus(amount: duration) : ics_time {
+        return plus(amount.negated());
+    }
+
+    /** the time from this wall clock to `other`'s (positive when `other` is later) */
+    def until(other: ics_time) : duration {
+        return wall.until(other.wall);
+    }
+
+    // ------------------------------------------------------------------ comparing
+
+    /** -1, 0, 1 by the wall clock */
+    def compare_to(other: ics_time) : _int64 {
+        return wall.compare_to(other.wall);
+    }
+
+    def operator==(other: ics_time) : bool { return wall == other.wall; }
+    def operator!=(other: ics_time) : bool { return wall != other.wall; }
+    def operator<(other: ics_time) : bool { return wall < other.wall; }
+    def operator<=(other: ics_time) : bool { return wall <= other.wall; }
+    def operator>(other: ics_time) : bool { return wall > other.wall; }
+    def operator>=(other: ics_time) : bool { return wall >= other.wall; }
+
+    /** true when the shape, the zone and the wall clock are all the same */
+    def same_as(other: ics_time) : bool {
+        return shape == other.shape && tzid == other.tzid && wall == other.wall;
+    }
+
+    override def hash_code() : _int64 {
+        return wall.hash_code();
+    }
+}

@@ -1,0 +1,28 @@
+mod ics;
+
+import ( std.data )
+
+/**
+ * Thrown by the ics classes for text that is not iCalendar as RFC 5545 describes it: a content line without a
+ * name, a parameter that is never closed, a DATE-TIME of the wrong shape, a recurrence rule with an unknown part
+ * or one that can never produce an occurrence, an END without its BEGIN. It is a parse_exception, so
+ * `catch(e: parse_exception)` catches it together with the other formats' errors.
+ *
+ * When the error is about a line of a file the line is recorded: `line` counts from 1 (the unfolded content line,
+ * so a folded line counts once) and is -1 when the error is not about a line. The message already names it:
+ *
+ *     ics: line 7: content line has no name: ":maxm@example.com"
+ */
+class ics_exception base parse_exception {
+    /** the content line the error is about, from 1, or -1 */
+    line : _int64 = 0 - 1;
+
+    /** an error that is not about a line of a text */
+    public ics_exception(message: string) -> base(message) {
+    }
+
+    /** an error at a content line; the message should already name it */
+    public ics_exception(message: string, line: _int64) -> base(message) {
+        self->line = line;
+    }
+}

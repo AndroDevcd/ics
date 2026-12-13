@@ -1,0 +1,1377 @@
+mod ics;
+
+import ( std.io, std.time )
+
+/** how often a recurrence repeats: the FREQ part of an RRULE */
+enum frequency {
+    secondly,
+    minutely,
+    hourly,
+    daily,
+    weekly,
+    monthly,
+    yearly
+}
+
+/**
+ * One BYDAY value of a recurrence rule: a weekday, with an ordinal for the n-th (or n-th last) one in the period:
+ * `TU`, `+1TU` (the first Tuesday), `-1SU` (the last Sunday). `day` counts Monday as 0 and Sunday as 6, as
+ * dateutil does; `nth` is 0 when there is no ordinal.
+ *
+ *     weekday_rule.parse("-1SU").to_string()       // "-1SU"
+ *     weekday_rule.of(day_of_week.monday, 3)        // +3MO
+ */
+class weekday_rule {
+    /** Monday 0 .. Sunday 6 */
+    day : _int64 = 0;
+    /** the ordinal: 1 the first, -1 the last, 0 none */
+    nth : _int64 = 0;
+
+    private static const names : string[] = new string[] { "MO", "TU", "WE", "TH", "FR", "SA", "SU" };
+
+    /** the weekday `day` (Monday 0 .. Sunday 6) with the ordinal `nth` (0 for none) */
+    weekday_rule(day: _int64, nth: _int64) {
+        self->day = day;
+        self->nth = nth;
+    }
+
+    /** the day of the week `day` without an ordinal */
+    static def of(day: day_of_week) : weekday_rule {
+        return new weekday_rule(day.value() - 1, 0);
+    }
+
+    /** the `nth` day of the week `day` in its period: 1 the first, -1 the last. 0 is refused. */
+    static def of(day: day_of_week, nth: _int64) : weekday_rule {
+        if(nth == 0) {
+            throw new ics_exception("ics: the ordinal of a weekday cannot be 0");
+        }
+        return new weekday_rule(day.value() - 1, nth);
+    }
+
+    /** the std.time day */
+    def day_of_week() : day_of_week {
+        return day_of_week.of(day + 1);
+    }
+
+    /** the two letters of a weekday: "MO" .. "SU" */
+    static def name_of(day: _int64) : string {
+        return names[day];
+    }
+
+    /** "MO" .. "SU" of the day, or -1 when `text` is not one (any case) */
+    static def day_of(text: string) : _int64 {
+        upper : string = io_strings.to_upper(text);
+        for(i : _int64 = 0; i < 7; i++) {
+            if(names[i] == upper) {
+                return i;
+            }
+        }
+        return 0 - 1;
+    }
+
+    /**
+     * Reads `MO`, `+1TU`, `-1SU`, `3fr` (the case of the letters does not matter; dateutil's `TU(+1)` form is read too).
+     * The ordinal is 1 to 53 in either direction. Throws ics_exception for anything else.
+     */
+    static def parse(text: string) : weekday_rule {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        i : _int64 = 0;
+        sign : _int64 = 1;
+        if(i < n && (d[i] == '+' || d[i] == '-')) {
+            if(d[i] == '-') { sign = 0 - 1; }
+            i++;
+        }
+        number : _int64 = 0;
+        digits : _int64 = 0;
+        while(i < n && d[i] >= '0' && d[i] <= '9') {
+            number = number * 10 + (d[i] - '0');
+            i++;
+            digits++;
+        }
+        rest : string = text.substring(i, n);
+        // dateutil's own form: TU(+1)
+        open : _int64 = io_strings.index_of(rest, '(');
+        if(open >= 0 && rest.ends_with(")") && digits == 0) {
+            inner : string = rest.substring(open + 1, rest.size() - 1);
+            if(!io_strings.is_int(inner)) {
+                throw new ics_exception("ics: not a weekday: \"" + text + "\"");
+            }
+            number = io_strings.parse_number(inner);
+            if(number < 0) { sign = 0 - 1; number = 0 - number; }
+            digits = 1;
+            rest = rest.substring(0, open);
+        }
+        day : _int64 = day_of(rest);
+        if(day < 0 || (digits > 0 && (number == 0 || number > 53)) || digits > 2) {
+            throw new ics_exception("ics: not a weekday: \"" + text + "\"");
+        }
+        if(digits == 0) {
+            if(i > 0) {
+                // a sign without a number ("+MO") is written back as it came, with 0 as "no ordinal"
+                return new weekday_rule(day, 0);
+            }
+            return new weekday_rule(day, 0);
+        }
+        return new weekday_rule(day, sign * number);
+    }
+
+    /** "MO", "+1TU", "-1SU" */
+    override def to_string() : string? {
+        if(nth == 0) {
+            return names[day];
+        }
+        if(nth > 0) {
+            return "+" + io_strings.int_to_string(nth) + names[day];
+        }
+        return io_strings.int_to_string(nth) + names[day];
+    }
+
+    def operator==(other: weekday_rule) : bool { return day == other.day && nth == other.nth; }
+    def operator!=(other: weekday_rule) : bool { return day != other.day || nth != other.nth; }
+}
+
+/**
+ * A recurrence rule: the RRULE value of RFC 5545 (3.3.10, 3.8.5.3), read, written and EXPANDED to the dates it
+ * names. This is a port of python-dateutil's rrule (its iterator, mask by mask) for the expansion and of
+ * icalendar's vRecur for the text.
+ *
+ *     rule := recurrence.parse("FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20260630");
+ *     rule.to_string()                                   // "FREQ=WEEKLY;UNTIL=20260630;BYDAY=MO,WE,FR"  (the order of the RFC)
+ *     for(at in rule.occurrences(ics_time.of(date_time.of(2026, 1, 5, 9, 0)), 5)) { ... }   // the first five
+ *
+ *     rule := recurrence.of(frequency.monthly).on(day_of_week.friday, 0 - 1).times(6);     // the last Friday, six times
+ *     rule.to_string()                                   // "FREQ=MONTHLY;COUNT=6;BYDAY=-1FR"
+ *
+ * The parts: every(n) is INTERVAL, times(n) COUNT, until(..) UNTIL, on(..) BYDAY, by_month, by_month_day,
+ * by_year_day, by_week_number (ISO weeks, WKST decides), by_hour, by_minute, by_second, by_position (BYSETPOS),
+ * week_starts (WKST). A part that is not of the RFC (an X- part, RSCALE, SKIP) is kept as text and written back.
+ * Rules are mutable while they are built; the setters return the rule. The expansion walks period by period
+ * from the start, so asking for occurrences far from the start costs time (as it does in dateutil).
+ *
+ * What is refused, with an ics_exception: an unknown FREQ, a BYSETPOS of 0 or beyond 366, an HOURLY /
+ * MINUTELY / SECONDLY rule whose BYHOUR / BYMINUTE / BYSECOND can never be reached from the start with its
+ * INTERVAL, a BYDAY that is not a weekday. RFC 5545 says instances on dates that do not exist (30 February) are
+ * skipped, and so they are. The dateutil extension BYEASTER is not read.
+ *
+ * Java's analogue is ical4j's Recur / RRule, Python's dateutil.rrule, Go's teambition/rrule-go.
+ */
+class recurrence {
+    // dateutil's numbering: it orders the periods from the longest
+    static const yearly : _int64 = 0;
+    static const monthly : _int64 = 1;
+    static const weekly : _int64 = 2;
+    static const daily : _int64 = 3;
+    static const hourly : _int64 = 4;
+    static const minutely : _int64 = 5;
+    static const secondly : _int64 = 6;
+
+    private static const freq_names : string[] = new string[] { "YEARLY", "MONTHLY", "WEEKLY", "DAILY", "HOURLY", "MINUTELY", "SECONDLY" };
+
+    /** the frequency as a number, see the constants */
+    freq : _int64 = daily;
+    /** INTERVAL, 1 when not given */
+    interval : _int64 = 1;
+    /** true when INTERVAL was given (it is written back only then, also when it is 1) */
+    interval_given : bool = false;
+    /** COUNT, or -1 when not given */
+    count : _int64 = 0 - 1;
+    /** UNTIL, or null */
+    until_at : ics_time? = null;
+    /** WKST as Monday 0 .. Sunday 6; Monday when not given */
+    wkst : _int64 = 0;
+    /** true when WKST was given (it is written back only then) */
+    wkst_given : bool = false;
+    bysetpos : list<_int64> = new list<_int64>();
+    bymonth : list<_int64> = new list<_int64>();
+    bymonthday : list<_int64> = new list<_int64>();
+    byyearday : list<_int64> = new list<_int64>();
+    byweekno : list<_int64> = new list<_int64>();
+    byday : list<weekday_rule> = new list<weekday_rule>();
+    byhour : list<_int64> = new list<_int64>();
+    byminute : list<_int64> = new list<_int64>();
+    bysecond : list<_int64> = new list<_int64>();
+    /** the parts the RFC does not have, as "NAME=value" texts in the order they came */
+    others : list<string> = new list<string>();
+
+    /** a rule that repeats every `how_often`, once per period, from the start */
+    recurrence(how_often: frequency) {
+        freq = number_of(how_often);
+    }
+
+    /** a daily rule (change it with the setters) */
+    recurrence() {
+    }
+
+    /** a rule with this frequency */
+    static def of(how_often: frequency) : recurrence {
+        return new recurrence(how_often);
+    }
+
+    /** dateutil's number of a frequency */
+    static def number_of(how_often: frequency) : _int64 {
+        when(how_often) {
+            frequency.yearly -> { return yearly; }
+            frequency.monthly -> { return monthly; }
+            frequency.weekly -> { return weekly; }
+            frequency.daily -> { return daily; }
+            frequency.hourly -> { return hourly; }
+            frequency.minutely -> { return minutely; }
+            else -> { return secondly; }
+        }
+    }
+
+    /** the frequency as the enum */
+    def how_often() : frequency {
+        when(freq) {
+            0 -> { return frequency.yearly; }
+            1 -> { return frequency.monthly; }
+            2 -> { return frequency.weekly; }
+            3 -> { return frequency.daily; }
+            4 -> { return frequency.hourly; }
+            5 -> { return frequency.minutely; }
+            else -> { return frequency.secondly; }
+        }
+    }
+
+    // ------------------------------------------------------------------ building
+
+    /** INTERVAL: every `n` periods (every 2 weeks). Returns this rule. */
+    def every(n: _int64) : self {
+        if(n < 1) {
+            throw new ics_exception("ics: INTERVAL must be 1 or more, not " + io_strings.int_to_string(n));
+        }
+        interval = n;
+        interval_given = true;
+        return self;
+    }
+
+    /** COUNT: `n` occurrences in all. Returns this rule. */
+    def times(n: _int64) : self {
+        if(n < 0) {
+            throw new ics_exception("ics: COUNT cannot be negative");
+        }
+        count = n;
+        return self;
+    }
+
+    /** UNTIL: the last moment an occurrence may start (included). Returns this rule. */
+    def until(at: ics_time) : self {
+        until_at = at;
+        return self;
+    }
+
+    /** UNTIL as a day (included whole). Returns this rule. */
+    def until(day: date) : self {
+        return until(ics_time.of(day));
+    }
+
+    /** UNTIL as a floating date and time. Returns this rule. */
+    def until(at: date_time) : self {
+        return until(ics_time.of(at));
+    }
+
+    /** BYDAY: on these days of the week. Returns this rule. */
+    def on(days: day_of_week[]) : self {
+        foreach(d in days) {
+            byday.add(weekday_rule.of(d));
+        }
+        return self;
+    }
+
+    def on(a: day_of_week) : self { return on(new day_of_week[] { a }); }
+    def on(a: day_of_week, b: day_of_week) : self { return on(new day_of_week[] { a, b }); }
+    def on(a: day_of_week, b: day_of_week, c: day_of_week) : self { return on(new day_of_week[] { a, b, c }); }
+    def on(a: day_of_week, b: day_of_week, c: day_of_week, d: day_of_week) : self { return on(new day_of_week[] { a, b, c, d }); }
+    def on(a: day_of_week, b: day_of_week, c: day_of_week, d: day_of_week, e: day_of_week) : self { return on(new day_of_week[] { a, b, c, d, e }); }
+
+    /** BYDAY with an ordinal: the `nth` `day` of the month or year (1 the first, -1 the last). Returns this rule. */
+    def on(day: day_of_week, nth: _int64) : self {
+        byday.add(weekday_rule.of(day, nth));
+        return self;
+    }
+
+    /** BYDAY as weekday rules. Returns this rule. */
+    def on_weekdays(rules: list<weekday_rule>) : self {
+        foreach(r in rules) { byday.add(r); }
+        return self;
+    }
+
+    /** WKST: the day a week starts on (Monday unless said). Returns this rule. */
+    def week_starts(day: day_of_week) : self {
+        wkst = day.value() - 1;
+        wkst_given = true;
+        return self;
+    }
+
+    /** BYMONTH: in these months (1 .. 12). Returns this rule. */
+    def by_month(months: _int64[]) : self { return add_all(bymonth, months); }
+    def by_month(month: _int64) : self { return by_month(new _int64[] { month }); }
+    /** BYMONTHDAY: on these days of the month (1 .. 31, -1 the last). Returns this rule. */
+    def by_month_day(days: _int64[]) : self { return add_all(bymonthday, days); }
+    def by_month_day(day: _int64) : self { return by_month_day(new _int64[] { day }); }
+    /** BYYEARDAY: on these days of the year (1 .. 366, -1 the last). Returns this rule. */
+    def by_year_day(days: _int64[]) : self { return add_all(byyearday, days); }
+    def by_year_day(day: _int64) : self { return by_year_day(new _int64[] { day }); }
+    /** BYWEEKNO: in these ISO weeks of the year (1 .. 53, -1 the last). Returns this rule. */
+    def by_week_number(weeks: _int64[]) : self { return add_all(byweekno, weeks); }
+    def by_week_number(week: _int64) : self { return by_week_number(new _int64[] { week }); }
+    /** BYHOUR (0 .. 23). Returns this rule. */
+    def by_hour(hours: _int64[]) : self { return add_all(byhour, hours); }
+    def by_hour(hour: _int64) : self { return by_hour(new _int64[] { hour }); }
+    /** BYMINUTE (0 .. 59). Returns this rule. */
+    def by_minute(minutes: _int64[]) : self { return add_all(byminute, minutes); }
+    def by_minute(minute: _int64) : self { return by_minute(new _int64[] { minute }); }
+    /** BYSECOND (0 .. 60). Returns this rule. */
+    def by_second(seconds: _int64[]) : self { return add_all(bysecond, seconds); }
+    def by_second(second: _int64) : self { return by_second(new _int64[] { second }); }
+    /** BYSETPOS: of all the instances a period produces, only these (1 the first, -1 the last). Returns this rule. */
+    def by_position(positions: _int64[]) : self {
+        foreach(p in positions) {
+            if(p == 0 || p > 366 || p < 0 - 366) {
+                throw new ics_exception("ics: BYSETPOS must be between 1 and 366, or between -366 and -1");
+            }
+        }
+        return add_all(bysetpos, positions);
+    }
+    def by_position(position: _int64) : self { return by_position(new _int64[] { position }); }
+
+    private def add_all(target: list<_int64>, values: _int64[]) : self {
+        foreach(v in values) { target.add(v); }
+        return self;
+    }
+
+    // ------------------------------------------------------------------ text
+
+    /**
+     * Reads an RRULE value (`FREQ=WEEKLY;COUNT=10;BYDAY=TU,TH`), the names in any case; `BYWEEKDAY` is read as
+     * BYDAY (dateutil's spelling), a trailing `;` is forgiven, a part the RFC does not name is kept as text.
+     * Throws ics_exception for a missing or unknown FREQ, a number that is not one, a weekday that is not one, an
+     * UNTIL that is not a DATE or DATE-TIME.
+     */
+    static def parse(text: string) : recurrence {
+        rule := new recurrence();
+        freq_seen : bool = false;
+        foreach(part in io_strings.split(text, ';')) {
+            if(io_strings.trim(part) == "") {
+                continue;
+            }
+            eq : _int64 = io_strings.index_of(part, '=');
+            if(eq < 0) {
+                throw new ics_exception("ics: the recurrence rule part \"" + part + "\" has no '='");
+            }
+            key : string = io_strings.to_upper(io_strings.trim(part.substring(0, eq)));
+            value : string = io_strings.trim(part.substring(eq + 1, part.size()));
+            if(key == "BYWEEKDAY") {
+                key = "BYDAY";
+            }
+            when(key) {
+                "FREQ" -> {
+                    rule.freq = freq_of(value);
+                    freq_seen = true;
+                }
+                "INTERVAL" -> {
+                    rule.interval = whole(value, key, 0);
+                    rule.interval_given = true;
+                }
+                "COUNT" -> { rule.count = whole(value, key, 0); }
+                "UNTIL" -> {
+                    if(!ics_time.looks_like(value)) {
+                        throw new ics_exception("ics: invalid until date: \"" + value + "\"");
+                    }
+                    rule.until_at = ics_time.parse(value);
+                }
+                "WKST" -> {
+                    day : _int64 = weekday_rule.day_of(value);
+                    if(day < 0) {
+                        throw new ics_exception("ics: WKST must be a weekday, not \"" + value + "\"");
+                    }
+                    rule.wkst = day;
+                    rule.wkst_given = true;
+                }
+                "BYDAY" -> {
+                    foreach(one in io_strings.split(value, ',')) {
+                        day_text : string = io_strings.trim(one);
+                        if(day_text == "") {
+                            throw new ics_exception("ics: invalid (empty) BYDAY specification");
+                        }
+                        rule.byday.add(weekday_rule.parse(day_text));
+                    }
+                }
+                "BYSETPOS" -> { rule.by_position(numbers(value, key, 0 - 366)); }
+                "BYMONTH" -> { numbers_into(rule.bymonth, value, key, 1); }
+                "BYMONTHDAY" -> { numbers_into(rule.bymonthday, value, key, 0 - 31); }
+                "BYYEARDAY" -> { numbers_into(rule.byyearday, value, key, 0 - 366); }
+                "BYWEEKNO" -> { numbers_into(rule.byweekno, value, key, 0 - 53); }
+                "BYHOUR" -> { numbers_into(rule.byhour, value, key, 0); }
+                "BYMINUTE" -> { numbers_into(rule.byminute, value, key, 0); }
+                "BYSECOND" -> { numbers_into(rule.bysecond, value, key, 0); }
+                else -> {
+                    if(io_strings.contains(value, ";")) {
+                        throw new ics_exception("ics: the value of " + key + " cannot contain ';'");
+                    }
+                    rule.others.add(key + "=" + value);
+                }
+            }
+        }
+        if(!freq_seen) {
+            throw new ics_exception("ics: a recurrence rule needs FREQ: \"" + text + "\"");
+        }
+        return rule;
+    }
+
+    /** the number of a FREQ name, any case */
+    static def freq_of(value: string) : _int64 {
+        upper : string = io_strings.to_upper(value);
+        for(i : _int64 = 0; i < 7; i++) {
+            if(freq_names[i] == upper) {
+                return i;
+            }
+        }
+        throw new ics_exception("ics: unknown FREQ \"" + value + "\" (YEARLY, MONTHLY, WEEKLY, DAILY, HOURLY, MINUTELY or SECONDLY)");
+    }
+
+    private static def whole(value: string, key: string, least: _int64) : _int64 {
+        if(!io_strings.is_int(value)) {
+            throw new ics_exception("ics: " + key + " expects a whole number, got: \"" + value + "\"");
+        }
+        n : _int64 = io_strings.parse_number(value);
+        if(n < least) {
+            throw new ics_exception("ics: " + key + " cannot be " + value);
+        }
+        return n;
+    }
+
+    private static def numbers(value: string, key: string, least: _int64) : _int64[] {
+        parts : list<string> = io_strings.split(value, ',');
+        result := new _int64[parts.size()];
+        for(i : _int64 = 0; i < parts.size(); i++) {
+            result[i] = whole(io_strings.trim(parts.at(i)), key, least);
+        }
+        return result;
+    }
+
+    private static def numbers_into(target: list<_int64>, value: string, key: string, least: _int64) {
+        foreach(n in numbers(value, key, least)) { target.add(n); }
+    }
+
+    private static def join_numbers(values: list<_int64>) : string {
+        buf := new char_buffer(32);
+        for(i : _int64 = 0; i < values.size(); i++) {
+            if(i > 0) { buf.append_char(','); }
+            buf.append(io_strings.int_to_string(values.at(i)));
+        }
+        return buf.build();
+    }
+
+    /**
+     * The RRULE value in the order of the RFC: FREQ, UNTIL, COUNT, INTERVAL, BYSECOND, BYMINUTE, BYHOUR, BYDAY,
+     * BYMONTHDAY, BYYEARDAY, BYWEEKNO, BYMONTH, BYSETPOS, WKST, then the other parts sorted by name. The values
+     * are written as they were given (no sorting of a list, INTERVAL=1 kept when it was written).
+     */
+    override def to_string() : string? {
+        parts := new list<string>();
+        parts.add("FREQ=" + freq_names[freq]);
+        if(until_at != null) {
+            parts.add("UNTIL=" + until_at!!.to_ical());
+        }
+        if(count >= 0) {
+            parts.add("COUNT=" + io_strings.int_to_string(count));
+        }
+        if(interval != 1 || interval_given) {
+            parts.add("INTERVAL=" + io_strings.int_to_string(interval));
+        }
+        if(bysecond.size() > 0) { parts.add("BYSECOND=" + join_numbers(bysecond)); }
+        if(byminute.size() > 0) { parts.add("BYMINUTE=" + join_numbers(byminute)); }
+        if(byhour.size() > 0) { parts.add("BYHOUR=" + join_numbers(byhour)); }
+        if(byday.size() > 0) {
+            buf := new char_buffer(32);
+            for(i : _int64 = 0; i < byday.size(); i++) {
+                if(i > 0) { buf.append_char(','); }
+                buf.append(byday.at(i).to_string()!!);
+            }
+            parts.add("BYDAY=" + buf.build());
+        }
+        if(bymonthday.size() > 0) { parts.add("BYMONTHDAY=" + join_numbers(bymonthday)); }
+        if(byyearday.size() > 0) { parts.add("BYYEARDAY=" + join_numbers(byyearday)); }
+        if(byweekno.size() > 0) { parts.add("BYWEEKNO=" + join_numbers(byweekno)); }
+        if(bymonth.size() > 0) { parts.add("BYMONTH=" + join_numbers(bymonth)); }
+        if(bysetpos.size() > 0) { parts.add("BYSETPOS=" + join_numbers(bysetpos)); }
+        if(wkst_given) { parts.add("WKST=" + weekday_rule.name_of(wkst)); }
+        if(others.size() > 0) {
+            sorted := new list<string>();
+            foreach(o in others) { sorted.add(o); }
+            io_strings.sort(sorted);
+            foreach(o in sorted) { parts.add(o); }
+        }
+        return io_strings.join(parts, ";");
+    }
+
+    /** the RRULE value, see to_string */
+    def to_ical() : string {
+        return to_string()!!;
+    }
+
+    // ------------------------------------------------------------------ expanding
+
+    /** an iterator over the occurrences from `start` (DTSTART, the first instance when it fits the rule) */
+    def occurrences(start: ics_time) : recurrence_iterator {
+        return new recurrence_iterator(self, start, until_at);
+    }
+
+    /**
+     * The iterator with UNTIL given as a wall clock time of the start's own clock (needed when UNTIL is in UTC and
+     * the start is in a zone: the caller converts); null for no UNTIL
+     */
+    def occurrences(start: ics_time, until_wall: ics_time?) : recurrence_iterator {
+        return new recurrence_iterator(self, start, until_wall);
+    }
+
+    /** the first `limit` occurrences from `start` (fewer when the rule ends before) */
+    def occurrences(start: ics_time, limit: _int64) : list<ics_time> {
+        result := new list<ics_time>();
+        it := occurrences(start);
+        while(result.size() < limit) {
+            next : ics_time? = it.next();
+            if(next == null) {
+                break;
+            }
+            result.add(next!!);
+        }
+        return result;
+    }
+
+    /**
+     * Every occurrence of a rule that ends (COUNT or UNTIL). A rule without an end is cut at `limit` occurrences
+     * and an ics_exception is thrown when it reaches it.
+     */
+    def all(start: ics_time, limit: _int64) : list<ics_time> {
+        result := occurrences(start, limit + 1);
+        if(result.size() > limit) {
+            throw new ics_exception("ics: the rule " + to_string()!! + " has more than " + io_strings.int_to_string(limit) + " occurrences");
+        }
+        return result;
+    }
+}
+
+/**
+ * The expansion of one recurrence from its start: `next()` gives the occurrences in order, null when the rule is
+ * done (a rule without COUNT or UNTIL is never done). The algorithm is python-dateutil's `rrule._iter`: for every
+ * period (a year, a month, a week, a day ...) the candidate days are marked in a mask of the year, the BY-parts
+ * strike out what does not fit, BYSETPOS picks positions, and the times of day are added.
+ *
+ *     it := recurrence.parse("FREQ=DAILY;COUNT=3").occurrences(ics_time.parse("19970902T090000"));
+ *     it.next()        // 1997-09-02T09:00:00
+ *     it.next()        // 1997-09-03T09:00:00
+ *
+ * The occurrences have the shape and zone of the start. Dates that do not exist are skipped (RFC 5545, 3.3.10).
+ */
+class recurrence_iterator : occurrence_source {
+    private rule : recurrence;
+    private start : ics_time;
+    private start_seconds : _int64 = 0;
+    private until_seconds : _int64 = 0;
+    private has_until : bool = false;
+
+    // the walking position
+    private year : _int64 = 0;
+    private month : _int64 = 0;
+    private day : _int64 = 0;
+    private hour : _int64 = 0;
+    private minute : _int64 = 0;
+    private second : _int64 = 0;
+    private weekday : _int64 = 0;
+
+    // the parts after dateutil's defaults were applied (sorted, unique; empty means "not given")
+    private freq : _int64 = 0;
+    private interval : _int64 = 1;
+    private wkst : _int64 = 0;
+    private bymonth : _int64[] = new _int64[0];
+    private byweekno : _int64[] = new _int64[0];
+    private byyearday : _int64[] = new _int64[0];
+    private byweekday : _int64[] = new _int64[0];
+    private bynweekday_day : _int64[] = new _int64[0];
+    private bynweekday_n : _int64[] = new _int64[0];
+    private bymonthday : _int64[] = new _int64[0];
+    private bynmonthday : _int64[] = new _int64[0];
+    private bysetpos : _int64[] = new _int64[0];
+    private byhour : _int64[] = new _int64[0];
+    private byminute : _int64[] = new _int64[0];
+    private bysecond : _int64[] = new _int64[0];
+    private fixed_timeset : _int64[] = new _int64[0];
+    private timeset : _int64[] = new _int64[0];
+
+    // the information about the year being walked (dateutil's _iterinfo)
+    private lastyear : _int64 = 0 - 1;
+    private lastmonth : _int64 = 0 - 1;
+    private yearlen : _int64 = 365;
+    private nextyearlen : _int64 = 365;
+    private yearordinal : _int64 = 0;
+    private yearweekday : _int64 = 0;
+    private leap : bool = false;
+    private wnomask : _int64[] = new _int64[0];
+    private has_wnomask : bool = false;
+    private nwdaymask : _int64[] = new _int64[0];
+    private has_nwdaymask : bool = false;
+
+    private count_left : _int64 = 0 - 1;
+    private pending : list<_int64> = new list<_int64>();
+    private pending_at : _int64 = 0;
+    private finished : bool = false;
+    private total : _int64 = 0;
+
+    private static const max_year : _int64 = 9999;
+
+    private static const m366range : _int64[] = new _int64[] { 0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366 };
+    private static const m365range : _int64[] = new _int64[] { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365 };
+
+    /** the occurrences of `rule` from `start`; `until_wall` is UNTIL on the start's wall clock, null for none */
+    recurrence_iterator(rule: recurrence, start: ics_time, until_wall: ics_time?) {
+        self->rule = rule;
+        self->start = start;
+        wall : date_time = start.date_time().truncated_to_seconds();
+        start_seconds = start.wall_seconds();
+        if(until_wall != null) {
+            has_until = true;
+            until_seconds = until_wall!!.wall_seconds();
+        }
+        year = wall.year();
+        month = wall.month_value();
+        day = wall.day();
+        hour = wall.hour();
+        minute = wall.minute();
+        second = wall.second();
+        weekday = wall.day_of_week().value() - 1;
+        freq = rule.freq;
+        interval = rule.interval;
+        wkst = rule.wkst;
+        count_left = rule.count;
+        prepare();
+    }
+
+    // ------------------------------------------------------------------ small helpers
+
+    private static def floor_div(a: _int64, b: _int64) : _int64 {
+        q : _int64 = a / b;
+        if(a % b != 0 && ((a < 0) != (b < 0))) {
+            q = q - 1;
+        }
+        return q;
+    }
+
+    private static def floor_mod(a: _int64, b: _int64) : _int64 {
+        return a - floor_div(a, b) * b;
+    }
+
+    private static def gcd(a: _int64, b: _int64) : _int64 {
+        x : _int64 = a;
+        y : _int64 = b;
+        if(x < 0) { x = 0 - x; }
+        if(y < 0) { y = 0 - y; }
+        while(y != 0) {
+            t : _int64 = x % y;
+            x = y;
+            y = t;
+        }
+        return x;
+    }
+
+    private static def contains(marks: _int64[], value: _int64) : bool {
+        for(i : _int64 = 0; i < sizeof(marks); i++) {
+            if(marks[i] == value) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** the values sorted and without doubles */
+    private static def sorted_set(values: list<_int64>) : _int64[] {
+        copy := new list<_int64>();
+        foreach(v in values) {
+            if(!copy.contains(v)) {
+                copy.add(v);
+            }
+        }
+        copy.sort({ a: _int64, b: _int64 -> return a - b; });
+        result := new _int64[copy.size()];
+        for(i : _int64 = 0; i < copy.size(); i++) {
+            result[i] = copy.at(i);
+        }
+        return result;
+    }
+
+    private static def epoch_day(y: _int64, m: _int64, d: _int64) : _int64 {
+        return date.of(y, m, d).to_epoch_day();
+    }
+
+    private static def days_in_month(y: _int64, m: _int64) : _int64 {
+        return date.days_in_month(y, m);
+    }
+
+    private static def is_leap(y: _int64) : bool {
+        return date.is_leap_year(y);
+    }
+
+    /** Monday 0 .. Sunday 6 of the day `index` of the current year (also beyond its end) */
+    private def wday(index: _int64) : _int64 {
+        return (yearweekday + index) % 7;
+    }
+
+    /** the month (1 .. 12) of the day `index` of the year; the days after the year belong to January */
+    private def mmask(index: _int64) : _int64 {
+        if(index >= yearlen) {
+            return 1;
+        }
+        range : _int64[] = m365range;
+        if(leap) { range = m366range; }
+        for(m : _int64 = 1; m <= 12; m++) {
+            if(index < range[m]) {
+                return m;
+            }
+        }
+        return 12;
+    }
+
+    /** the day of the month (1 ..) of the day `index` of the year */
+    private def mdaymask(index: _int64) : _int64 {
+        if(index >= yearlen) {
+            return index - yearlen + 1;
+        }
+        range : _int64[] = m365range;
+        if(leap) { range = m366range; }
+        m : _int64 = mmask(index);
+        return index - range[m - 1] + 1;
+    }
+
+    /** the day of the month counted from its end (-1 the last) of the day `index` of the year */
+    private def nmdaymask(index: _int64) : _int64 {
+        if(index >= yearlen) {
+            return index - yearlen - 31;
+        }
+        range : _int64[] = m365range;
+        if(leap) { range = m366range; }
+        m : _int64 = mmask(index);
+        return index - range[m];
+    }
+
+    private def mrange(m: _int64) : _int64 {
+        if(leap) { return m366range[m]; }
+        return m365range[m];
+    }
+
+    // ------------------------------------------------------------------ dateutil's constructor
+
+    private def prepare() {
+        if(rule.bysetpos.size() > 0) {
+            foreach(p in rule.bysetpos) {
+                if(p == 0 || p > 366 || p < 0 - 366) {
+                    throw new ics_exception("ics: BYSETPOS must be between 1 and 366, or between -366 and -1");
+                }
+            }
+            bysetpos = sorted_set(rule.bysetpos);
+        }
+        month_default : bool = false;
+        monthday_default : bool = false;
+        weekday_default : bool = false;
+        if(rule.byweekno.size() == 0 && rule.byyearday.size() == 0 && rule.bymonthday.size() == 0 && rule.byday.size() == 0) {
+            if(freq == recurrence.yearly) {
+                if(rule.bymonth.size() == 0) {
+                    month_default = true;
+                }
+                monthday_default = true;
+            } else if(freq == recurrence.monthly) {
+                monthday_default = true;
+            } else if(freq == recurrence.weekly) {
+                weekday_default = true;
+            }
+        }
+        if(month_default) {
+            bymonth = new _int64[] { month };
+        } else {
+            bymonth = sorted_set(rule.bymonth);
+        }
+        byyearday = sorted_set(rule.byyearday);
+        if(monthday_default) {
+            bymonthday = new _int64[] { day };
+            bynmonthday = new _int64[0];
+        } else {
+            positive := new list<_int64>();
+            negative := new list<_int64>();
+            foreach(d in rule.bymonthday) {
+                if(d > 0) { positive.add(d); }
+                if(d < 0) { negative.add(d); }
+            }
+            bymonthday = sorted_set(positive);
+            bynmonthday = sorted_set(negative);
+        }
+        byweekno = sorted_set(rule.byweekno);
+        if(weekday_default) {
+            byweekday = new _int64[] { weekday };
+        } else {
+            plain := new list<_int64>();
+            ndays := new list<_int64>();
+            nns := new list<_int64>();
+            foreach(w in rule.byday) {
+                if(w.nth == 0 || freq > recurrence.monthly) {
+                    plain.add(w.day);
+                } else {
+                    // unique pairs, sorted by day then n
+                    seen : bool = false;
+                    for(i : _int64 = 0; i < ndays.size(); i++) {
+                        if(ndays.at(i) == w.day && nns.at(i) == w.nth) { seen = true; }
+                    }
+                    if(!seen) {
+                        ndays.add(w.day);
+                        nns.add(w.nth);
+                    }
+                }
+            }
+            byweekday = sorted_set(plain);
+            // sort the pairs
+            for(i : _int64 = 0; i < ndays.size(); i++) {
+                for(j : _int64 = i + 1; j < ndays.size(); j++) {
+                    if(ndays.at(j) < ndays.at(i) || (ndays.at(j) == ndays.at(i) && nns.at(j) < nns.at(i))) {
+                        td : _int64 = ndays.at(i); ndays.put(i, ndays.at(j)); ndays.put(j, td);
+                        tn : _int64 = nns.at(i); nns.put(i, nns.at(j)); nns.put(j, tn);
+                    }
+                }
+            }
+            bynweekday_day = new _int64[ndays.size()];
+            bynweekday_n = new _int64[ndays.size()];
+            for(i : _int64 = 0; i < ndays.size(); i++) {
+                bynweekday_day[i] = ndays.at(i);
+                bynweekday_n[i] = nns.at(i);
+            }
+        }
+        // the time parts
+        if(rule.byhour.size() == 0) {
+            if(freq < recurrence.hourly) { byhour = new _int64[] { hour }; } else { byhour = new _int64[0]; }
+        } else if(freq == recurrence.hourly) {
+            byhour = construct_byset(hour, rule.byhour, 24);
+        } else {
+            byhour = sorted_set(rule.byhour);
+        }
+        if(rule.byminute.size() == 0) {
+            if(freq < recurrence.minutely) { byminute = new _int64[] { minute }; } else { byminute = new _int64[0]; }
+        } else if(freq == recurrence.minutely) {
+            byminute = construct_byset(minute, rule.byminute, 60);
+        } else {
+            byminute = sorted_set(rule.byminute);
+        }
+        if(rule.bysecond.size() == 0) {
+            if(freq < recurrence.secondly) { bysecond = new _int64[] { second }; } else { bysecond = new _int64[0]; }
+        } else if(freq == recurrence.secondly) {
+            bysecond = construct_byset(second, rule.bysecond, 60);
+        } else {
+            bysecond = sorted_set(rule.bysecond);
+        }
+        if(freq < recurrence.hourly) {
+            times := new list<_int64>();
+            foreach(h in byhour) {
+                foreach(m in byminute) {
+                    foreach(s in bysecond) {
+                        times.add(h * 3600 + m * 60 + s);
+                    }
+                }
+            }
+            fixed_timeset = sorted_set(times);
+            timeset = fixed_timeset;
+        } else {
+            if((freq >= recurrence.hourly && sizeof(byhour) > 0 && !contains(byhour, hour))
+                || (freq >= recurrence.minutely && sizeof(byminute) > 0 && !contains(byminute, minute))
+                || (freq >= recurrence.secondly && sizeof(bysecond) > 0 && !contains(bysecond, second))) {
+                timeset = new _int64[0];
+            } else {
+                timeset = time_set(hour, minute, second);
+            }
+        }
+        rebuild(year, month);
+    }
+
+    /** dateutil's __construct_byset: the values of a BYxxx at the level of FREQ that the interval can reach from `start` */
+    private def construct_byset(start_value: _int64, values: list<_int64>, radix: _int64) : _int64[] {
+        kept := new list<_int64>();
+        g : _int64 = gcd(interval, radix);
+        foreach(n in values) {
+            if(g == 1 || floor_mod(n - start_value, g) == 0) {
+                if(!kept.contains(n)) { kept.add(n); }
+            }
+        }
+        if(kept.size() == 0) {
+            throw new ics_exception("ics: the rule " + rule.to_string()!! + " can never occur: its BY-part cannot be reached from the start with its INTERVAL");
+        }
+        return sorted_set(kept);
+    }
+
+    /** dateutil's __mod_distance: how many wraps of `radix` until the next value in `values`, and that value */
+    private def mod_distance(value: _int64, values: _int64[], radix: _int64, wraps: _int64[]) : _int64 {
+        accumulator : _int64 = 0;
+        v : _int64 = value;
+        for(i : _int64 = 1; i <= radix; i++) {
+            next : _int64 = v + interval;
+            accumulator += floor_div(next, radix);
+            v = floor_mod(next, radix);
+            if(contains(values, v)) {
+                wraps[0] = accumulator;
+                return v;
+            }
+        }
+        throw new ics_exception("ics: the rule " + rule.to_string()!! + " can never occur");
+    }
+
+    /** the times of a day for HOURLY / MINUTELY / SECONDLY at the position `h:m:s` */
+    private def time_set(h: _int64, m: _int64, s: _int64) : _int64[] {
+        times := new list<_int64>();
+        if(freq == recurrence.hourly) {
+            foreach(mi in byminute) {
+                foreach(se in bysecond) {
+                    times.add(h * 3600 + mi * 60 + se);
+                }
+            }
+        } else if(freq == recurrence.minutely) {
+            foreach(se in bysecond) {
+                times.add(h * 3600 + m * 60 + se);
+            }
+        } else {
+            times.add(h * 3600 + m * 60 + s);
+        }
+        return sorted_set(times);
+    }
+
+    // ------------------------------------------------------------------ dateutil's _iterinfo.rebuild
+
+    private def rebuild(y: _int64, m: _int64) {
+        if(y != lastyear) {
+            leap = is_leap(y);
+            yearlen = 365;
+            if(leap) { yearlen = 366; }
+            nextyearlen = 365;
+            if(is_leap(y + 1)) { nextyearlen = 366; }
+            first : date = date.of(y, 1, 1);
+            yearordinal = first.to_epoch_day();
+            yearweekday = first.day_of_week().value() - 1;
+            has_wnomask = false;
+            if(sizeof(byweekno) > 0) {
+                has_wnomask = true;
+                wnomask = new _int64[yearlen + 7];
+                no1wkst : _int64 = floor_mod(7 - yearweekday + wkst, 7);
+                firstwkst : _int64 = no1wkst;
+                wyearlen : _int64 = 0;
+                if(no1wkst >= 4) {
+                    no1wkst = 0;
+                    wyearlen = yearlen + floor_mod(yearweekday - wkst, 7);
+                } else {
+                    wyearlen = yearlen - no1wkst;
+                }
+                div : _int64 = wyearlen / 7;
+                remainder : _int64 = wyearlen % 7;
+                numweeks : _int64 = div + remainder / 4;
+                foreach(given in byweekno) {
+                    n : _int64 = given;
+                    if(n < 0) {
+                        n += numweeks + 1;
+                    }
+                    if(!(0 < n && n <= numweeks)) {
+                        continue;
+                    }
+                    i : _int64 = 0;
+                    if(n > 1) {
+                        i = no1wkst + (n - 1) * 7;
+                        if(no1wkst != firstwkst) {
+                            i -= 7 - firstwkst;
+                        }
+                    } else {
+                        i = no1wkst;
+                    }
+                    for(j : _int64 = 0; j < 7; j++) {
+                        wnomask[i] = 1;
+                        i++;
+                        if(wday(i) == wkst) {
+                            break;
+                        }
+                    }
+                }
+                if(contains(byweekno, 1)) {
+                    // week number 1 of the next year may start in this one
+                    i : _int64 = no1wkst + numweeks * 7;
+                    if(no1wkst != firstwkst) {
+                        i -= 7 - firstwkst;
+                    }
+                    if(i < yearlen) {
+                        for(j : _int64 = 0; j < 7; j++) {
+                            wnomask[i] = 1;
+                            i++;
+                            if(wday(i) == wkst) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if(no1wkst != 0) {
+                    // the last week of the year before may reach into this one
+                    lnumweeks : _int64 = 0 - 1;
+                    if(!contains(byweekno, 0 - 1)) {
+                        lyearweekday : _int64 = date.of(y - 1, 1, 1).day_of_week().value() - 1;
+                        lno1wkst : _int64 = floor_mod(7 - lyearweekday + wkst, 7);
+                        lyearlen : _int64 = 365;
+                        if(is_leap(y - 1)) { lyearlen = 366; }
+                        if(lno1wkst >= 4) {
+                            lno1wkst = 0;
+                            lnumweeks = 52 + floor_mod(lyearlen + floor_mod(lyearweekday - wkst, 7), 7) / 4;
+                        } else {
+                            lnumweeks = 52 + floor_mod(yearlen - no1wkst, 7) / 4;
+                        }
+                    }
+                    if(contains(byweekno, lnumweeks)) {
+                        for(i : _int64 = 0; i < no1wkst; i++) {
+                            wnomask[i] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if(sizeof(bynweekday_day) > 0 && (m != lastmonth || y != lastyear)) {
+            firsts := new list<_int64>();
+            lasts := new list<_int64>();
+            if(freq == recurrence.yearly) {
+                if(sizeof(bymonth) > 0) {
+                    foreach(mo in bymonth) {
+                        firsts.add(mrange(mo - 1));
+                        lasts.add(mrange(mo));
+                    }
+                } else {
+                    firsts.add(0);
+                    lasts.add(yearlen);
+                }
+            } else if(freq == recurrence.monthly) {
+                firsts.add(mrange(m - 1));
+                lasts.add(mrange(m));
+            }
+            if(firsts.size() > 0) {
+                has_nwdaymask = true;
+                nwdaymask = new _int64[yearlen];
+                for(r : _int64 = 0; r < firsts.size(); r++) {
+                    first : _int64 = firsts.at(r);
+                    last : _int64 = lasts.at(r) - 1;
+                    for(k : _int64 = 0; k < sizeof(bynweekday_day); k++) {
+                        wd : _int64 = bynweekday_day[k];
+                        n : _int64 = bynweekday_n[k];
+                        i : _int64 = 0;
+                        if(n < 0) {
+                            i = last + (n + 1) * 7;
+                            i -= floor_mod(wday(i) - wd, 7);
+                        } else {
+                            i = first + (n - 1) * 7;
+                            i += floor_mod(7 - wday(i) + wd, 7);
+                        }
+                        if(first <= i && i <= last) {
+                            nwdaymask[i] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        lastyear = y;
+        lastmonth = m;
+    }
+
+    // ------------------------------------------------------------------ dateutil's _iter, one period at a time
+
+    /** the next occurrence, or null when the rule is done */
+    override def next() : ics_time? {
+        while(true) {
+            if(pending_at < pending.size()) {
+                value : _int64 = pending.at(pending_at);
+                pending_at++;
+                return ics_time.of_wall_seconds(value, start);
+            }
+            if(finished) {
+                return null;
+            }
+            pending.clear();
+            pending_at = 0;
+            fill();
+        }
+        return null;
+    }
+
+    /** the day marks of the current period: `dayset[i]` is i for a candidate day, -1 otherwise; `bounds` gets start and end */
+    private def day_set(bounds: _int64[]) : _int64[] {
+        marks := new _int64[yearlen + 7];
+        for(i : _int64 = 0; i < sizeof(marks); i++) { marks[i] = 0 - 1; }
+        if(freq == recurrence.yearly) {
+            for(i : _int64 = 0; i < yearlen; i++) { marks[i] = i; }
+            bounds[0] = 0;
+            bounds[1] = yearlen;
+        } else if(freq == recurrence.monthly) {
+            first : _int64 = mrange(month - 1);
+            last : _int64 = mrange(month);
+            for(i : _int64 = first; i < last; i++) { marks[i] = i; }
+            bounds[0] = first;
+            bounds[1] = last;
+        } else if(freq == recurrence.weekly) {
+            i : _int64 = epoch_day(year, month, day) - yearordinal;
+            bounds[0] = i;
+            for(j : _int64 = 0; j < 7; j++) {
+                marks[i] = i;
+                i++;
+                if(wday(i) == wkst) {
+                    break;
+                }
+            }
+            bounds[1] = i;
+        } else {
+            i : _int64 = epoch_day(year, month, day) - yearordinal;
+            marks[i] = i;
+            bounds[0] = i;
+            bounds[1] = i + 1;
+        }
+        return marks;
+    }
+
+    /** an occurrence that passed the filters: false when the rule ends here */
+    private def emit(value: _int64) : bool {
+        if(has_until && value > until_seconds) {
+            finished = true;
+            return false;
+        }
+        if(value >= start_seconds) {
+            if(count_left >= 0) {
+                count_left--;
+                if(count_left < 0) {
+                    finished = true;
+                    return false;
+                }
+            }
+            total++;
+            pending.add(value);
+        }
+        return true;
+    }
+
+    private def fill() {
+        bounds := new _int64[2];
+        dayset : _int64[] = day_set(bounds);
+        start_i : _int64 = bounds[0];
+        end_i : _int64 = bounds[1];
+        filtered : bool = false;
+        for(i : _int64 = start_i; i < end_i; i++) {
+            if(dayset[i] < 0) {
+                continue;
+            }
+            out : bool = false;
+            if(sizeof(bymonth) > 0 && !contains(bymonth, mmask(i))) { out = true; }
+            else if(has_wnomask && wnomask[i] == 0) { out = true; }
+            else if(sizeof(byweekday) > 0 && !contains(byweekday, wday(i))) { out = true; }
+            else if(has_nwdaymask && (i >= sizeof(nwdaymask) || nwdaymask[i] == 0)) { out = true; }
+            else if((sizeof(bymonthday) > 0 || sizeof(bynmonthday) > 0) && !contains(bymonthday, mdaymask(i)) && !contains(bynmonthday, nmdaymask(i))) { out = true; }
+            else if(sizeof(byyearday) > 0) {
+                if(i < yearlen) {
+                    if(!contains(byyearday, i + 1) && !contains(byyearday, 0 - yearlen + i)) { out = true; }
+                } else {
+                    if(!contains(byyearday, i + 1 - yearlen) && !contains(byyearday, 0 - nextyearlen + i - yearlen)) { out = true; }
+                }
+            }
+            if(out) {
+                dayset[i] = 0 - 1;
+                filtered = true;
+            }
+        }
+        // the results of this period
+        if(sizeof(bysetpos) > 0 && sizeof(timeset) > 0) {
+            candidates := new list<_int64>();
+            for(i : _int64 = start_i; i < end_i; i++) {
+                if(dayset[i] >= 0) { candidates.add(dayset[i]); }
+            }
+            poslist := new list<_int64>();
+            foreach(pos in bysetpos) {
+                daypos : _int64 = 0;
+                timepos : _int64 = 0;
+                if(pos < 0) {
+                    daypos = floor_div(pos, sizeof(timeset));
+                    timepos = floor_mod(pos, sizeof(timeset));
+                } else {
+                    daypos = floor_div(pos - 1, sizeof(timeset));
+                    timepos = floor_mod(pos - 1, sizeof(timeset));
+                }
+                index : _int64 = daypos;
+                if(index < 0) { index += candidates.size(); }
+                if(index < 0 || index >= candidates.size()) {
+                    continue;
+                }
+                value : _int64 = (yearordinal + candidates.at(index)) * 86400 + timeset[timepos];
+                if(!poslist.contains(value)) {
+                    poslist.add(value);
+                }
+            }
+            poslist.sort({ a: _int64, b: _int64 -> return a - b; });
+            foreach(value in poslist) {
+                if(!emit(value)) {
+                    return;
+                }
+            }
+        } else {
+            for(i : _int64 = start_i; i < end_i; i++) {
+                if(dayset[i] < 0) { continue; }
+                day_seconds : _int64 = (yearordinal + i) * 86400;
+                foreach(t in timeset) {
+                    if(!emit(day_seconds + t)) {
+                        return;
+                    }
+                }
+            }
+        }
+        advance(filtered);
+    }
+
+    /** moves the position to the next period (dateutil's "Handle frequency and interval") */
+    private def advance(filtered: bool) {
+        fixday : bool = false;
+        if(freq == recurrence.yearly) {
+            year += interval;
+            if(year > max_year) {
+                finished = true;
+                return;
+            }
+            rebuild(year, month);
+        } else if(freq == recurrence.monthly) {
+            month += interval;
+            if(month > 12) {
+                div : _int64 = month / 12;
+                remainder : _int64 = month % 12;
+                month = remainder;
+                year += div;
+                if(month == 0) {
+                    month = 12;
+                    year -= 1;
+                }
+                if(year > max_year) {
+                    finished = true;
+                    return;
+                }
+            }
+            rebuild(year, month);
+        } else if(freq == recurrence.weekly) {
+            if(wkst > weekday) {
+                day += 0 - (weekday + 1 + (6 - wkst)) + interval * 7;
+            } else {
+                day += 0 - (weekday - wkst) + interval * 7;
+            }
+            weekday = wkst;
+            fixday = true;
+        } else if(freq == recurrence.daily) {
+            day += interval;
+            fixday = true;
+        } else if(freq == recurrence.hourly) {
+            if(filtered) {
+                // jump to one iteration before the next day
+                hour += ((23 - hour) / interval) * interval;
+            }
+            ndays : _int64 = 0;
+            if(sizeof(byhour) > 0) {
+                wraps := new _int64[1];
+                hour = mod_distance(hour, byhour, 24, wraps);
+                ndays = wraps[0];
+            } else {
+                ndays = floor_div(hour + interval, 24);
+                hour = floor_mod(hour + interval, 24);
+            }
+            if(ndays != 0) {
+                day += ndays;
+                fixday = true;
+            }
+            timeset = time_set(hour, minute, second);
+        } else if(freq == recurrence.minutely) {
+            if(filtered) {
+                minute += ((1439 - (hour * 60 + minute)) / interval) * interval;
+            }
+            valid : bool = false;
+            rep_rate : _int64 = 24 * 60;
+            steps : _int64 = rep_rate / gcd(interval, rep_rate);
+            for(j : _int64 = 0; j < steps; j++) {
+                nhours : _int64 = 0;
+                if(sizeof(byminute) > 0) {
+                    wraps := new _int64[1];
+                    minute = mod_distance(minute, byminute, 60, wraps);
+                    nhours = wraps[0];
+                } else {
+                    nhours = floor_div(minute + interval, 60);
+                    minute = floor_mod(minute + interval, 60);
+                }
+                div : _int64 = floor_div(hour + nhours, 24);
+                hour = floor_mod(hour + nhours, 24);
+                if(div != 0) {
+                    day += div;
+                    fixday = true;
+                    filtered = false;
+                }
+                if(sizeof(byhour) == 0 || contains(byhour, hour)) {
+                    valid = true;
+                    break;
+                }
+            }
+            if(!valid) {
+                throw new ics_exception("ics: the rule " + rule.to_string()!! + " can never occur: its INTERVAL and BYHOUR leave nothing");
+            }
+            timeset = time_set(hour, minute, second);
+        } else if(freq == recurrence.secondly) {
+            if(filtered) {
+                second += ((86399 - (hour * 3600 + minute * 60 + second)) / interval) * interval;
+            }
+            rep_rate : _int64 = 24 * 3600;
+            valid : bool = false;
+            steps : _int64 = rep_rate / gcd(interval, rep_rate);
+            for(j : _int64 = 0; j < steps; j++) {
+                nminutes : _int64 = 0;
+                if(sizeof(bysecond) > 0) {
+                    wraps := new _int64[1];
+                    second = mod_distance(second, bysecond, 60, wraps);
+                    nminutes = wraps[0];
+                } else {
+                    nminutes = floor_div(second + interval, 60);
+                    second = floor_mod(second + interval, 60);
+                }
+                div : _int64 = floor_div(minute + nminutes, 60);
+                minute = floor_mod(minute + nminutes, 60);
+                if(div != 0) {
+                    hour += div;
+                    div = floor_div(hour, 24);
+                    hour = floor_mod(hour, 24);
+                    if(div != 0) {
+                        day += div;
+                        fixday = true;
+                    }
+                }
+                if((sizeof(byhour) == 0 || contains(byhour, hour)) && (sizeof(byminute) == 0 || contains(byminute, minute))
+                        && (sizeof(bysecond) == 0 || contains(bysecond, second))) {
+                    valid = true;
+                    break;
+                }
+            }
+            if(!valid) {
+                throw new ics_exception("ics: the rule " + rule.to_string()!! + " can never occur: its INTERVAL, BYHOUR and BYMINUTE leave nothing");
+            }
+            timeset = time_set(hour, minute, second);
+        }
+        if(fixday && day > 28) {
+            daysinmonth : _int64 = days_in_month(year, month);
+            if(day > daysinmonth) {
+                while(day > daysinmonth) {
+                    day -= daysinmonth;
+                    month += 1;
+                    if(month == 13) {
+                        month = 1;
+                        year += 1;
+                        if(year > max_year) {
+                            finished = true;
+                            return;
+                        }
+                    }
+                    daysinmonth = days_in_month(year, month);
+                }
+                rebuild(year, month);
+            }
+        }
+    }
+}

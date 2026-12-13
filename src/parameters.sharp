@@ -1,0 +1,331 @@
+mod ics;
+
+import ( std.io )
+
+/**
+ * The parameters of a property (RFC 5545, 3.2): the `;NAME=value` pairs between a property's name and its colon,
+ * such as `TZID=Europe/Vienna`, `CN="Rasmussen, Max"` or `DELEGATED-TO="mailto:a@x","mailto:b@x"`. Names are
+ * case-insensitive and kept upper case; a parameter may have several values; the order is the order of the file.
+ *
+ *     p := parameters.parse("CN=Max Rasmussen;ROLE=REQ-PARTICIPANT");
+ *     p.value("cn")                      // "Max Rasmussen"
+ *     p.has("ROLE")                      // true
+ *     p.put("RSVP", "TRUE").to_ical()    // CN="Max Rasmussen";ROLE=REQ-PARTICIPANT;RSVP=TRUE   (sorted, quoted where needed)
+ *
+ * Reading follows icalendar: quotes hide `; : ,`, a `\` before one of them does too (RFC 2445 producers),
+ * white space around `;` and `=` is forgiven, `^^` `^n` `^'` are RFC 6868 escapes. Writing quotes a value that has
+ * `, ; :` or an apostrophe or ends in a backslash, always quotes ALTREP, DELEGATED-FROM/TO, DIR, MEMBER, SENT-BY
+ * (and CN when it has a blank or an apostrophe), turns a double quote into `^'`, and leaves out `TZID=UTC`.
+ */
+class parameters {
+    private names : list<string> = new list<string>();
+    private values : list<list<string> > = new list<list<string> >();
+
+    /** no parameters */
+    parameters() {
+    }
+
+    /** the parameters that must always be written in quotes */
+    private static def always_quoted(name: string) : bool {
+        return name == "ALTREP" || name == "DELEGATED-FROM" || name == "DELEGATED-TO" || name == "DIR" || name == "MEMBER"
+            || name == "SENT-BY" || name == "X-ADDRESS" || name == "X-TITLE" || name == "LINKREL";
+    }
+
+    // ------------------------------------------------------------------ reading and changing
+
+    /** how many parameters there are */
+    def size() : _int64 { return names.size(); }
+
+    /** true when there are none */
+    def is_empty() : bool { return names.size() == 0; }
+
+    /** the names, upper case, in the order of the file */
+    def keys() : list<string> {
+        copy := new list<string>();
+        foreach(n in names) { copy.add(n); }
+        return copy;
+    }
+
+    private def index_of(name: string) : _int64 {
+        upper : string = io_strings.to_upper(name);
+        for(i : _int64 = 0; i < names.size(); i++) {
+            if(names.at(i) == upper) {
+                return i;
+            }
+        }
+        return 0 - 1;
+    }
+
+    /** true when the parameter is there (any case) */
+    def has(name: string) : bool {
+        return index_of(name) >= 0;
+    }
+
+    /** the first value of the parameter, or null when it is not there */
+    def value(name: string) : string? {
+        i : _int64 = index_of(name);
+        if(i < 0) {
+            return null;
+        }
+        found : list<string> = values.at(i);
+        if(found.size() == 0) {
+            return "";
+        }
+        return found.at(0);
+    }
+
+    /** all values of the parameter (a new list; empty when it is not there) */
+    def values_of(name: string) : list<string> {
+        result := new list<string>();
+        i : _int64 = index_of(name);
+        if(i >= 0) {
+            foreach(v in values.at(i)) { result.add(v); }
+        }
+        return result;
+    }
+
+    /** sets the parameter to one value (replacing what was there). Returns these parameters. */
+    def put(name: string, value: string) : self {
+        one := new list<string>();
+        one.add(value);
+        return put_all(name, one);
+    }
+
+    /** sets the parameter to several values. Returns these parameters. */
+    def put_all(name: string, all: list<string>) : self {
+        upper : string = io_strings.to_upper(name);
+        copy := new list<string>();
+        foreach(v in all) { copy.add(v); }
+        i : _int64 = index_of(upper);
+        if(i >= 0) {
+            values.put(i, copy);
+        } else {
+            names.add(upper);
+            values.add(copy);
+        }
+        return self;
+    }
+
+    /** removes the parameter when it is there. Returns these parameters. */
+    def remove(name: string) : self {
+        i : _int64 = index_of(name);
+        if(i >= 0) {
+            names.remove_at(i);
+            values.remove_at(i);
+        }
+        return self;
+    }
+
+    /** a copy */
+    def copy() : parameters {
+        made := new parameters();
+        for(i : _int64 = 0; i < names.size(); i++) {
+            made.put_all(names.at(i), values.at(i));
+        }
+        return made;
+    }
+
+    /** true when both have the same names with the same values, whatever the order */
+    def same_as(other: parameters) : bool {
+        if(names.size() != other.names.size()) {
+            return false;
+        }
+        for(i : _int64 = 0; i < names.size(); i++) {
+            j : _int64 = other.index_of(names.at(i));
+            if(j < 0) {
+                return false;
+            }
+            a : list<string> = values.at(i);
+            b : list<string> = other.values.at(j);
+            if(a.size() != b.size()) {
+                return false;
+            }
+            for(k : _int64 = 0; k < a.size(); k++) {
+                if(a.at(k) != b.at(k)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------ text
+
+    /**
+     * Reads the text between a property's name and its colon (`CN=Max;ROLE=CHAIR`). Throws ics_exception for a
+     * parameter without `=`, a name that is not a token, or a value with a control character or a bare quote.
+     */
+    static def parse(text: string) : parameters {
+        result := new parameters();
+        if(text == "") {
+            return result;
+        }
+        foreach(param in content_line.split_quoted(text, ';')) {
+            eq : _int64 = content_line.index_outside_quotes(param, '=');
+            if(eq < 0) {
+                throw new ics_exception("ics: \"" + param + "\" is not a parameter: it has no '='");
+            }
+            key : string = io_strings.trim(param.substring(0, eq));
+            content_line.check_token(key);
+            raw : string = param.substring(eq + 1, param.size());
+            found := new list<string>();
+            foreach(v in content_line.split_quoted(raw, ',')) {
+                found.add(parse_value(v));
+            }
+            if(found.size() == 0) {
+                found.add(raw);
+            }
+            result.put_all(key, found);
+        }
+        return result;
+    }
+
+    /** one value as written: quoted or not, with the RFC 2445 and RFC 6868 escapes undone */
+    private static def parse_value(v: string) : string {
+        d : _int8[] = v.data!!;
+        n : _int64 = sizeof(d);
+        if(n >= 2 && d[0] == '"' && d[n - 1] == '"') {
+            inner : string = v.substring(1, n - 1);
+            check_safe(io_strings.replace_text(inner, "\\\"", ""), true, v);
+            return unescape_6868(unquote_escapes(inner));
+        }
+        check_safe(v, false, v);
+        return unescape_6868(content_line.unescape_delimiters(v));
+    }
+
+    /** `\"` becomes `"` and `\\` becomes `\`; a lone backslash stays */
+    private static def unquote_escapes(v: string) : string {
+        d : _int8[] = v.data!!;
+        n : _int64 = sizeof(d);
+        buf := new char_buffer(n);
+        for(i : _int64 = 0; i < n; i++) {
+            if(d[i] == 92 && i + 1 < n && (d[i + 1] == '"' || d[i + 1] == 92)) {
+                buf.append_char(d[i + 1]);
+                i++;
+            } else {
+                buf.append_char(d[i]);
+            }
+        }
+        return buf.build();
+    }
+
+    /** a value may not have control characters; an unquoted one may not have `" , : ;` either */
+    private static def check_safe(v: string, quoted: bool, shown: string) {
+        d : _int8[] = v.data!!;
+        for(i : _int64 = 0; i < sizeof(d); i++) {
+            c : _int64 = d[i];
+            bad : bool = (c >= 0 && c <= 8) || (c >= 10 && c <= 31) || c == 127 || c == '"';
+            if(!quoted && (c == ',' || c == ':' || c == ';')) {
+                bad = true;
+            }
+            if(bad) {
+                throw new ics_exception("ics: the parameter value " + shown + " has a character that is not allowed there");
+            }
+        }
+    }
+
+    /** RFC 6868: `^^` is `^`, `^n` is a line end, `^'` is a double quote; any other `^` stays */
+    static def unescape_6868(v: string) : string {
+        d : _int8[] = v.data!!;
+        n : _int64 = sizeof(d);
+        buf := new char_buffer(n);
+        for(i : _int64 = 0; i < n; i++) {
+            if(d[i] == '^' && i + 1 < n) {
+                next : _int64 = d[i + 1];
+                if(next == '^') { buf.append_char('^'); i++; continue; }
+                if(next == 'n') { buf.append_char('\n'); i++; continue; }
+                if(next == 39) { buf.append_char('"'); i++; continue; }
+            }
+            buf.append_char(d[i]);
+        }
+        return buf.build();
+    }
+
+    /** RFC 6868: `^` becomes `^^`, a line end `^n`, a double quote `^'` */
+    static def escape_6868(v: string) : string {
+        d : _int8[] = v.data!!;
+        n : _int64 = sizeof(d);
+        buf := new char_buffer(n + 8);
+        for(i : _int64 = 0; i < n; i++) {
+            c : _int64 = d[i];
+            if(c == '^') {
+                buf.append("^^");
+            } else if(c == '\r') {
+                buf.append("^n");
+                if(i + 1 < n && d[i + 1] == '\n') { i++; }
+            } else if(c == '\n') {
+                buf.append("^n");
+            } else if(c == '"') {
+                buf.append("^'");
+            } else {
+                buf.append_char(c);
+            }
+        }
+        return buf.build();
+    }
+
+    /** a value in quotes when it needs them (`, ; :`, an apostrophe, a trailing backslash) or when `always` */
+    static def quote(v: string, always: bool) : string {
+        d : _int8[] = v.data!!;
+        n : _int64 = sizeof(d);
+        needs : bool = always || (n > 0 && d[n - 1] == 92);
+        for(i : _int64 = 0; i < n && !needs; i++) {
+            c : _int64 = d[i];
+            if(c == ',' || c == ';' || c == ':') {
+                needs = true;
+            }
+            // the typographic apostrophe U+2019 (E2 80 99), as icalendar quotes it
+            if((c & 255) == 0xE2 && i + 2 < n && (d[i + 1] & 255) == 0x80 && (d[i + 2] & 255) == 0x99) {
+                needs = true;
+            }
+        }
+        if(needs) {
+            return "\"" + v + "\"";
+        }
+        return v;
+    }
+
+    /** the text between the name and the colon, the names sorted; "" when there are none */
+    def to_ical() : string {
+        return to_ical(true);
+    }
+
+    /** the same, with the names in their own order when `sorted` is false */
+    def to_ical(sorted: bool) : string {
+        order := new list<string>();
+        foreach(n in names) { order.add(n); }
+        if(sorted) {
+            io_strings.sort(order);
+        }
+        buf := new char_buffer(64);
+        first : bool = true;
+        foreach(name in order) {
+            vals : list<string> = values.at(index_of(name));
+            if(name == "TZID" && vals.size() == 1 && vals.at(0) == "UTC") {
+                continue;
+            }
+            always : bool = always_quoted(name);
+            if(name == "CN") {
+                foreach(v in vals) {
+                    if(io_strings.contains(v, " ") || io_strings.contains(v, "'")) { always = true; }
+                }
+            }
+            if(!first) {
+                buf.append_char(';');
+            }
+            first = false;
+            buf.append(name).append_char('=');
+            for(i : _int64 = 0; i < vals.size(); i++) {
+                if(i > 0) {
+                    buf.append_char(',');
+                }
+                buf.append(quote(escape_6868(vals.at(i)), always));
+            }
+        }
+        return buf.build();
+    }
+
+    override def to_string() : string? {
+        return to_ical();
+    }
+}

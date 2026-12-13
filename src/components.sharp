@@ -1,0 +1,874 @@
+mod ics;
+
+import ( std.io, std.time )
+
+/**
+ * What an event, a to-do and a journal entry share (RFC 5545, 3.6.1 - 3.6.3): a title (SUMMARY), a description,
+ * a location, a UID, a start (DTSTART), the recurrence (RRULE, RDATE, EXDATE) with its expansion to occurrences,
+ * alarms, attendees and an organizer, categories, a status, a URL, the stamps. The setters return the component,
+ * so they chain; the readers give "" for a text that is not there and null for a time that is not there.
+ *
+ *     e.title("Standup").starts(date_time.of(2026, 1, 5, 9, 0)).lasts(duration.of_minutes(15));
+ *     e.repeats(frequency.weekly).on(day_of_week.monday, day_of_week.wednesday).times(10);
+ *     foreach(at in e.occurrences(date.of(2026, 1, 1), date.of(2026, 1, 31))) { ... }
+ *
+ * `owner` is the calendar the component belongs to: it is where the TZIDs are looked up.
+ */
+class scheduled base ics_component {
+    /** the calendar this component is in, when it is in one */
+    owner : ics_calendar? = null;
+
+    scheduled(name: string) -> base(name) {
+    }
+
+    // ------------------------------------------------------------------ texts
+
+    /** SUMMARY, or "" */
+    def title() : string { return property("SUMMARY") ?: ""; }
+    /** sets SUMMARY. Returns this component. */
+    def title(text: string) : self { return set_text("SUMMARY", text); }
+    /** DESCRIPTION, or "" */
+    def description() : string { return property("DESCRIPTION") ?: ""; }
+    def description(text: string) : self { return set_text("DESCRIPTION", text); }
+    /** LOCATION, or "" */
+    def location() : string { return property("LOCATION") ?: ""; }
+    def location(text: string) : self { return set_text("LOCATION", text); }
+    /** UID, or "" */
+    def uid() : string { return property("UID") ?: ""; }
+    def uid(text: string) : self { return set_text("UID", text); }
+    /** STATUS (CONFIRMED, TENTATIVE, CANCELLED, NEEDS-ACTION, COMPLETED ...), or "" */
+    def status() : string { return property("STATUS") ?: ""; }
+    def status(text: string) : self { return set_raw("STATUS", io_strings.to_upper(text)); }
+    /** URL, or "" */
+    def url() : string { return raw("URL") ?: ""; }
+    def url(text: string) : self { return set_raw("URL", text); }
+    /** CLASS (PUBLIC, PRIVATE, CONFIDENTIAL), or "" */
+    def access() : string { return property("CLASS") ?: ""; }
+    def access(text: string) : self { return set_raw("CLASS", io_strings.to_upper(text)); }
+    /** PRIORITY 0 .. 9 (0 when not there) */
+    def priority() : _int64 {
+        found : property? = find("PRIORITY");
+        if(found == null) { return 0; }
+        return found!!.whole();
+    }
+    def priority(value: _int64) : self { return put(property.of_whole("PRIORITY", value)); }
+    /** SEQUENCE (0 when not there) */
+    def sequence() : _int64 {
+        found : property? = find("SEQUENCE");
+        if(found == null) { return 0; }
+        return found!!.whole();
+    }
+    def sequence(value: _int64) : self { return put(property.of_whole("SEQUENCE", value)); }
+
+    /** the CATEGORIES, every value of every CATEGORIES property */
+    def categories() : list<string> {
+        result := new list<string>();
+        foreach(p in all("CATEGORIES")) {
+            foreach(c in p.texts()) { result.add(c); }
+        }
+        return result;
+    }
+    /** adds a category (one CATEGORIES property per call). Returns this component. */
+    def category(text: string) : self { return add(property.of_text("CATEGORIES", text)); }
+
+    /** the ORGANIZER's address ("mailto:..."), or "" */
+    def organizer() : string { return raw("ORGANIZER") ?: ""; }
+    /** sets the organizer: an address such as "mailto:ann@example.com". Returns this component. */
+    def organizer(address: string) : self { return set_raw("ORGANIZER", address); }
+    /** the organizer property with its parameters (CN, SENT-BY), or null */
+    def organizer_property() : property? { return find("ORGANIZER"); }
+
+    /** the addresses of the ATTENDEEs */
+    def attendees() : list<string> {
+        result := new list<string>();
+        foreach(p in all("ATTENDEE")) { result.add(p.value()); }
+        return result;
+    }
+    /** adds an attendee. Returns this component. */
+    def attendee(address: string) : self { return add(property.of_raw("ATTENDEE", address)); }
+    /** adds an attendee with a name (CN) and a role (REQ-PARTICIPANT, OPT-PARTICIPANT, CHAIR, ""). Returns this component. */
+    def attendee(address: string, name: string, role: string) : self {
+        params := new parameters().put("CN", name);
+        if(role != "") { params.put("ROLE", io_strings.to_upper(role)); }
+        return add(new property("ATTENDEE", params, address));
+    }
+    /** the ATTENDEE properties with their parameters */
+    def attendee_properties() : list<property> { return all("ATTENDEE"); }
+
+    // ------------------------------------------------------------------ times
+
+    /** true when DTSTART is there */
+    def has_start() : bool { return has("DTSTART"); }
+
+    /** DTSTART. Throws ics_exception when the component has none (check has_start). */
+    def starts() : ics_time {
+        found : ics_time? = time_of("DTSTART");
+        if(found == null) {
+            throw new ics_exception("ics: the " + name + " has no DTSTART");
+        }
+        return found!!;
+    }
+    /** sets DTSTART. Returns this component. */
+    def starts(at: ics_time) : self { return set_time("DTSTART", at); }
+    /** DTSTART as a floating date and time */
+    def starts(at: date_time) : self { return starts(ics_time.of(at)); }
+    /** DTSTART as a whole day */
+    def starts(day: date) : self { return starts(ics_time.of(day)); }
+    /** DTSTART as a wall clock time in a zone */
+    def starts(at: zoned_date_time) : self { return starts(ics_time.of(at)); }
+    /** DTSTART as a moment in UTC */
+    def starts(at: instant) : self { return starts(ics_time.of(at)); }
+
+    /** DTSTAMP, or null */
+    def stamp() : ics_time? { return time_of("DTSTAMP"); }
+    /** sets DTSTAMP (written in UTC). Returns this component. */
+    def stamp(at: instant) : self { return set_time("DTSTAMP", ics_time.of(at)); }
+    /** CREATED, or null */
+    def created() : ics_time? { return time_of("CREATED"); }
+    def created(at: instant) : self { return set_time("CREATED", ics_time.of(at)); }
+    /** LAST-MODIFIED, or null */
+    def modified() : ics_time? { return time_of("LAST-MODIFIED"); }
+    def modified(at: instant) : self { return set_time("LAST-MODIFIED", ics_time.of(at)); }
+    /** RECURRENCE-ID: which occurrence of a recurring component this one replaces, or null */
+    def recurrence_id() : ics_time? { return time_of("RECURRENCE-ID"); }
+    def recurrence_id(at: ics_time) : self { return set_time("RECURRENCE-ID", at); }
+
+    // ------------------------------------------------------------------ recurrence
+
+    /** the RRULEs (usually one; the same objects every time, changes show in the text) */
+    def rules() : list<recurrence> {
+        result := new list<recurrence>();
+        foreach(p in all("RRULE")) { result.add(p.rule()); }
+        return result;
+    }
+
+    /** true when the component has an RRULE or an RDATE */
+    def is_recurring() : bool { return has("RRULE") || has("RDATE"); }
+
+    /** adds an RRULE that repeats `how_often`; the rule is returned so its parts can be chained onto it */
+    def repeats(how_often: frequency) : recurrence {
+        return repeats(recurrence.of(how_often));
+    }
+
+    /** adds an RRULE; the rule is returned */
+    def repeats(rule: recurrence) : recurrence {
+        add(property.of_rule("RRULE", rule));
+        return rule;
+    }
+
+    /** the RDATEs (a PERIOD counts as its start) */
+    def extra_dates() : list<ics_time> {
+        result := new list<ics_time>();
+        foreach(p in all("RDATE")) {
+            foreach(at in p.times()) { result.add(at); }
+        }
+        return result;
+    }
+    /** adds an RDATE. Returns this component. */
+    def also_on(at: ics_time) : self { return add(property.of_time("RDATE", at)); }
+    def also_on(at: date_time) : self { return also_on(ics_time.of(at)); }
+    def also_on(day: date) : self { return also_on(ics_time.of(day)); }
+
+    /** the EXDATEs */
+    def excluded_dates() : list<ics_time> {
+        result := new list<ics_time>();
+        foreach(p in all("EXDATE")) {
+            foreach(at in p.times()) { result.add(at); }
+        }
+        return result;
+    }
+    /** adds an EXDATE. Returns this component. */
+    def exclude(at: ics_time) : self { return add(property.of_time("EXDATE", at)); }
+    def exclude(at: date_time) : self { return exclude(ics_time.of(at)); }
+    def exclude(day: date) : self { return exclude(ics_time.of(day)); }
+
+    /** the zone rules of a TZID: from the owning calendar, else from the database alone */
+    def zone(tzid: string) : zone_source? {
+        if(owner != null) {
+            return owner!!.zone(tzid);
+        }
+        return zone_sources.of(tzid);
+    }
+
+    /** `at` on the wall clock of `like`'s zone: a value in another zone or in UTC is converted, the rest kept */
+    private def on_wall_of(at: ics_time, like: ics_time) : ics_time {
+        if(like.has_zone()) {
+            target : zone_source? = zone(like.zone()!!);
+            if(at.is_utc() && target != null) {
+                moment : instant = at.to_instant(null);
+                return ics_time.of_zone(date_time.of_instant(moment, target!!.offset_at(moment)), like.zone()!!);
+            }
+            if(at.has_zone() && at.zone()!! != like.zone()!! && target != null) {
+                source : zone_source? = zone(at.zone()!!);
+                if(source != null) {
+                    moment : instant = at.to_instant(source);
+                    return ics_time.of_zone(date_time.of_instant(moment, target!!.offset_at(moment)), like.zone()!!);
+                }
+            }
+            return at;
+        }
+        if(like.is_utc() && at.has_zone()) {
+            source : zone_source? = zone(at.zone()!!);
+            if(source != null) {
+                return ics_time.of(at.to_instant(source));
+            }
+        }
+        return at;
+    }
+
+    /**
+     * The recurrence set of this component: DTSTART, the RRULEs, RDATEs and EXDATEs, with every date moved to
+     * the start's wall clock (an EXDATE in UTC against a start in Europe/Vienna is converted). The set is built
+     * from the properties each time.
+     */
+    def recurrence_set() : recurrence_set {
+        made := new recurrence_set();
+        if(has_start()) {
+            first : ics_time = starts();
+            made.start = first;
+            made.zone(zone_of(first));
+            foreach(r in rules()) { made.rule(r); }
+            foreach(p in all("EXRULE")) { made.exclude_rule(p.rule()); }
+            foreach(at in extra_dates()) { made.date(on_wall_of(at, first)); }
+            foreach(at in excluded_dates()) { made.exclude(on_wall_of(at, first)); }
+        } else {
+            foreach(at in extra_dates()) { made.date(at); }
+            foreach(at in excluded_dates()) { made.exclude(at); }
+        }
+        return made;
+    }
+
+    private def zone_of(at: ics_time) : zone_source? {
+        if(at.has_zone()) {
+            return zone(at.zone()!!);
+        }
+        return null;
+    }
+
+    /**
+     * The occurrences that start from `from` to `to` (both included), in order: DTSTART itself when it is in the
+     * window, then what the rules and RDATEs give, without the EXDATEs. The values have the shape of DTSTART (a
+     * DATE for an all-day event, the zone of a zoned one). A component without DTSTART has only its RDATEs.
+     */
+    def occurrences(from: ics_time, to: ics_time) : list<ics_time> {
+        return recurrence_set().between(from, to, true);
+    }
+
+    /** the occurrences from the wall clock time `from` to `to`, both included */
+    def occurrences(from: date_time, to: date_time) : list<ics_time> {
+        return occurrences(ics_time.of(from), ics_time.of(to));
+    }
+
+    /** the occurrences from the start of the day `from` to the end of the day `to` */
+    def occurrences(from: date, to: date) : list<ics_time> {
+        return occurrences(ics_time.of(from.at_start_of_day()), ics_time.of(to.at_time(23, 59, 59)));
+    }
+
+    /** the first `limit` occurrences */
+    def occurrences(limit: _int64) : list<ics_time> {
+        return recurrence_set().first(limit);
+    }
+
+    // ------------------------------------------------------------------ alarms
+
+    /** the VALARMs inside this component */
+    def alarms() : list<alarm> {
+        result := new list<alarm>();
+        foreach(c in children) {
+            if(c is alarm) {
+                result.add(c as alarm);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Adds a display alarm `before` the start (`duration.of_minutes(10)` rings ten minutes before; a negative
+     * duration rings after). The alarm is returned so it can be changed (`.description(..)`, `.sound()`).
+     */
+    def alarm(before: duration) : alarm {
+        made := new alarm();
+        made.trigger(before.negated());
+        made.set_raw("ACTION", "DISPLAY");
+        made.description(title());
+        add_child(made);
+        return made;
+    }
+
+    /** adds a VALARM. Returns this component. */
+    def add_alarm(a: alarm) : self {
+        return add_child(a);
+    }
+}
+
+/**
+ * A VEVENT (RFC 5545, 3.6.1): what `scheduled` has, plus the end (DTEND or DURATION) and TRANSP.
+ *
+ *     e := new event().title("Standup").starts(date_time.of(2026, 1, 5, 9, 0)).lasts(duration.of_minutes(15));
+ *     e.ends()!!.to_string()        // "2026-01-05T09:15:00"
+ *     e.lasts().to_string()         // "15m"
+ */
+class event base scheduled {
+    event() -> base("VEVENT") {
+    }
+
+    /**
+     * When the event ends: DTEND when there is one, else the start plus DURATION, else - for an all-day event - the
+     * next day (RFC 5545: an event with a DATE start and no end lasts the day), else the start itself; null without a start
+     */
+    def ends() : ics_time? {
+        found : ics_time? = time_of("DTEND");
+        if(found != null) {
+            return found;
+        }
+        if(!has_start()) {
+            return null;
+        }
+        first : ics_time = starts();
+        length : property? = find("DURATION");
+        if(length != null) {
+            return first.plus(length!!.span());
+        }
+        if(first.is_date()) {
+            return first.plus(duration.of_days(1));
+        }
+        return first;
+    }
+
+    /** sets DTEND (and drops a DURATION). Returns this event. */
+    def ends(at: ics_time) : self {
+        remove("DURATION");
+        return set_time("DTEND", at);
+    }
+    def ends(at: date_time) : self { return ends(ics_time.of(at)); }
+    def ends(day: date) : self { return ends(ics_time.of(day)); }
+    def ends(at: zoned_date_time) : self { return ends(ics_time.of(at)); }
+    def ends(at: instant) : self { return ends(ics_time.of(at)); }
+
+    /** how long the event lasts: DURATION, else DTEND minus DTSTART, else a day for an all-day event, else nothing */
+    def lasts() : duration {
+        length : property? = find("DURATION");
+        if(length != null) {
+            return length!!.span();
+        }
+        if(!has_start()) {
+            return duration.zero;
+        }
+        end : ics_time? = ends();
+        if(end == null) {
+            return duration.zero;
+        }
+        return starts().until(end!!);
+    }
+
+    /** sets DURATION (and drops a DTEND). Returns this event. */
+    def lasts(length: duration) : self {
+        remove("DTEND");
+        return put(property.of_duration("DURATION", length));
+    }
+
+    /** TRANSP: "OPAQUE" (the default: the time is busy) or "TRANSPARENT" */
+    def transparency() : string { return property("TRANSP") ?: "OPAQUE"; }
+    def transparency(text: string) : self { return set_raw("TRANSP", io_strings.to_upper(text)); }
+}
+
+/**
+ * A VTODO (RFC 5545, 3.6.2): what `scheduled` has, plus DUE, COMPLETED and PERCENT-COMPLETE.
+ *
+ *     t := new todo().title("Renew domain").due(date.of(2026, 3, 1));
+ *     t.due()!!.to_string()         // "2026-03-01"
+ */
+class todo base scheduled {
+    todo() -> base("VTODO") {
+    }
+
+    /** DUE, else the start plus DURATION, else null */
+    def due() : ics_time? {
+        found : ics_time? = time_of("DUE");
+        if(found != null) {
+            return found;
+        }
+        length : property? = find("DURATION");
+        if(length != null && has_start()) {
+            return starts().plus(length!!.span());
+        }
+        return null;
+    }
+    /** sets DUE (and drops a DURATION). Returns this to-do. */
+    def due(at: ics_time) : self {
+        remove("DURATION");
+        return set_time("DUE", at);
+    }
+    def due(at: date_time) : self { return due(ics_time.of(at)); }
+    def due(day: date) : self { return due(ics_time.of(day)); }
+    def due(at: zoned_date_time) : self { return due(ics_time.of(at)); }
+
+    /** DURATION, else DUE minus DTSTART, else nothing */
+    def lasts() : duration {
+        length : property? = find("DURATION");
+        if(length != null) {
+            return length!!.span();
+        }
+        end : ics_time? = time_of("DUE");
+        if(end == null || !has_start()) {
+            return duration.zero;
+        }
+        return starts().until(end!!);
+    }
+    /** sets DURATION (and drops DUE). Returns this to-do. */
+    def lasts(length: duration) : self {
+        remove("DUE");
+        return put(property.of_duration("DURATION", length));
+    }
+
+    /** COMPLETED, or null */
+    def completed() : ics_time? { return time_of("COMPLETED"); }
+    /** marks the to-do done at `at` (STATUS:COMPLETED, PERCENT-COMPLETE:100). Returns this to-do. */
+    def completed(at: instant) : self {
+        set_time("COMPLETED", ics_time.of(at));
+        set_raw("STATUS", "COMPLETED");
+        return put(property.of_whole("PERCENT-COMPLETE", 100));
+    }
+    /** PERCENT-COMPLETE, 0 when not there */
+    def percent_complete() : _int64 {
+        found : property? = find("PERCENT-COMPLETE");
+        if(found == null) { return 0; }
+        return found!!.whole();
+    }
+    def percent_complete(value: _int64) : self { return put(property.of_whole("PERCENT-COMPLETE", value)); }
+}
+
+/**
+ * A VJOURNAL (RFC 5545, 3.6.3): a note on a day. What `scheduled` has; a journal has no end.
+ *
+ *     j := new journal().title("Notes").starts(date.of(2026, 1, 5)).description("What happened.");
+ */
+class journal base scheduled {
+    journal() -> base("VJOURNAL") {
+    }
+}
+
+/**
+ * A VFREEBUSY (RFC 5545, 3.6.4): the busy and free periods of someone between DTSTART and DTEND.
+ *
+ *     fb := new free_busy().starts(..).ends(..).busy(ics_period.parse("19970308T160000Z/PT3H"));
+ *     fb.periods()                      // every FREEBUSY period, with its FBTYPE in `kind_of`
+ */
+class free_busy base ics_component {
+    free_busy() -> base("VFREEBUSY") {
+    }
+
+    /** DTSTART, or null */
+    def starts() : ics_time? { return time_of("DTSTART"); }
+    def starts(at: ics_time) : self { return set_time("DTSTART", at); }
+    /** DTEND, or null */
+    def ends() : ics_time? { return time_of("DTEND"); }
+    def ends(at: ics_time) : self { return set_time("DTEND", at); }
+    /** UID, or "" */
+    def uid() : string { return property("UID") ?: ""; }
+    def uid(text: string) : self { return set_text("UID", text); }
+    /** ORGANIZER, or "" */
+    def organizer() : string { return raw("ORGANIZER") ?: ""; }
+    def organizer(address: string) : self { return set_raw("ORGANIZER", address); }
+    /** the ATTENDEE addresses */
+    def attendees() : list<string> {
+        result := new list<string>();
+        foreach(p in all("ATTENDEE")) { result.add(p.value()); }
+        return result;
+    }
+    def attendee(address: string) : self { return add(property.of_raw("ATTENDEE", address)); }
+
+    /** every period of every FREEBUSY property, in order */
+    def periods() : list<ics_period> {
+        result := new list<ics_period>();
+        foreach(p in all("FREEBUSY")) {
+            foreach(per in p.periods()) { result.add(per); }
+        }
+        return result;
+    }
+
+    /** the FBTYPE of the FREEBUSY property at `index` (BUSY when it has none) */
+    def kind_of(index: _int64) : string {
+        found : property = all("FREEBUSY").at(index);
+        return io_strings.to_upper(found.params.value("FBTYPE") ?: "BUSY");
+    }
+
+    /** adds a FREEBUSY period of type BUSY. Returns this component. */
+    def busy(period: ics_period) : self {
+        return add(property.of_raw("FREEBUSY", period.to_ical()));
+    }
+
+    /** adds a FREEBUSY period of the type `kind` (FREE, BUSY, BUSY-TENTATIVE, BUSY-UNAVAILABLE). Returns this component. */
+    def period(period: ics_period, kind: string) : self {
+        return add(new property("FREEBUSY", new parameters().put("FBTYPE", io_strings.to_upper(kind)), period.to_ical()));
+    }
+}
+
+/**
+ * A VALARM (RFC 5545, 3.6.6): when and how to remind. The TRIGGER is a duration relative to the start (negative:
+ * before it; `RELATED=END` relates it to the end) or an absolute moment.
+ *
+ *     a := new alarm().display("Standup in 10 minutes").trigger(duration.of_minutes(-10));
+ *     a.trigger_before()            // 10m  (how long before the start)
+ *     a.fires_at(ics_time.parse("20260105T090000"))    // 2026-01-05T08:50:00
+ */
+class alarm base ics_component {
+    alarm() -> base("VALARM") {
+    }
+
+    /** ACTION: DISPLAY, AUDIO, EMAIL or another; "" when not there */
+    def action() : string { return property("ACTION") ?: ""; }
+    def action(text: string) : self { return set_raw("ACTION", io_strings.to_upper(text)); }
+    /** DESCRIPTION, or "" */
+    def description() : string { return property("DESCRIPTION") ?: ""; }
+    def description(text: string) : self { return set_text("DESCRIPTION", text); }
+    /** SUMMARY (the subject of an EMAIL alarm), or "" */
+    def summary() : string { return property("SUMMARY") ?: ""; }
+    def summary(text: string) : self { return set_text("SUMMARY", text); }
+
+    /** a DISPLAY alarm with this text. Returns this alarm. */
+    def display(text: string) : self {
+        set_raw("ACTION", "DISPLAY");
+        return description(text);
+    }
+    /** an AUDIO alarm. Returns this alarm. */
+    def sound() : self { return set_raw("ACTION", "AUDIO"); }
+    /** an EMAIL alarm with a subject, a body and a recipient. Returns this alarm. */
+    def email(subject: string, body: string, to: string) : self {
+        set_raw("ACTION", "EMAIL");
+        summary(subject);
+        description(body);
+        return add(property.of_raw("ATTENDEE", to));
+    }
+
+    /** the TRIGGER as a duration relative to the start (or the end, see relates_to_end), null when it is absolute or missing */
+    def trigger() : duration? {
+        found : property? = find("TRIGGER");
+        if(found == null) {
+            return null;
+        }
+        if(found!!.value_type() == "DATE-TIME") {
+            return null;
+        }
+        return found!!.span();
+    }
+
+    /** the TRIGGER as an absolute moment (VALUE=DATE-TIME), null when it is relative or missing */
+    def trigger_at() : ics_time? {
+        found : property? = find("TRIGGER");
+        if(found == null || found!!.value_type() != "DATE-TIME") {
+            return null;
+        }
+        return found!!.time();
+    }
+
+    /** how long before the start the alarm fires (the trigger negated); zero for an absolute trigger */
+    def trigger_before() : duration {
+        rel : duration? = trigger();
+        if(rel == null) {
+            return duration.zero;
+        }
+        return rel!!.negated();
+    }
+
+    /** true when the TRIGGER has RELATED=END */
+    def relates_to_end() : bool {
+        found : property? = find("TRIGGER");
+        if(found == null) {
+            return false;
+        }
+        return io_strings.to_upper(found!!.params.value("RELATED") ?: "START") == "END";
+    }
+
+    /** sets a relative TRIGGER (`duration.of_minutes(-10)`: ten minutes before). Returns this alarm. */
+    def trigger(relative: duration) : self {
+        return put(property.of_duration("TRIGGER", relative));
+    }
+
+    /** sets a relative TRIGGER counted from the end. Returns this alarm. */
+    def trigger_from_end(relative: duration) : self {
+        return put(new property("TRIGGER", new parameters().put("RELATED", "END"), durations.to_ical(relative)));
+    }
+
+    /** sets an absolute TRIGGER (written in UTC). Returns this alarm. */
+    def trigger(at: instant) : self {
+        return put(new property("TRIGGER", new parameters().put("VALUE", "DATE-TIME"), ics_time.of(at).to_ical()));
+    }
+
+    /** when the alarm fires for an occurrence that starts at `start` and ends at `end` */
+    def fires_at(start: ics_time, end: ics_time) : ics_time {
+        absolute : ics_time? = trigger_at();
+        if(absolute != null) {
+            return absolute!!;
+        }
+        rel : duration = trigger() ?: duration.zero;
+        if(relates_to_end()) {
+            return end.plus(rel);
+        }
+        return start.plus(rel);
+    }
+
+    /** when the alarm fires for an occurrence that starts at `start` (a RELATED=END trigger counts from the start here) */
+    def fires_at(start: ics_time) : ics_time {
+        return fires_at(start, start);
+    }
+
+    /** REPEAT: how many times more the alarm repeats (0 when not there) */
+    def repeat() : _int64 {
+        found : property? = find("REPEAT");
+        if(found == null) { return 0; }
+        return found!!.whole();
+    }
+    /** DURATION: the time between the repeats, or null */
+    def repeat_every() : duration? {
+        found : property? = find("DURATION");
+        if(found == null) { return null; }
+        return found!!.span();
+    }
+    /** repeats the alarm `times` more times, `every` apart. Returns this alarm. */
+    def repeats(times: _int64, every: duration) : self {
+        put(property.of_whole("REPEAT", times));
+        return put(property.of_duration("DURATION", every));
+    }
+}
+
+/**
+ * A VTIMEZONE (RFC 5545, 3.6.5): a TZID and its observances - the STANDARD and DAYLIGHT components, each with the
+ * offset before and after it and the dates it takes effect (DTSTART with an RRULE or RDATEs).
+ *
+ *     tz := cal.timezones().at(0);
+ *     tz.tzid()                       // "Europe/Vienna"
+ *     tz.to_zone_source().offset_at(instant.parse("2012-07-01T00:00:00Z"))   // +02:00
+ *
+ * `to_zone_source()` turns the observances into rules the ics_time values can use when std.time's database does
+ * not know the TZID (calendar.zone decides).
+ */
+class timezone base ics_component {
+    private made : custom_zone? = null;
+
+    timezone() -> base("VTIMEZONE") {
+    }
+
+    /** TZID, or "" */
+    def tzid() : string { return property("TZID") ?: ""; }
+    def tzid(text: string) : self { return set_text("TZID", text); }
+
+    /** the STANDARD and DAYLIGHT observances in file order */
+    def observances() : list<observance> {
+        result := new list<observance>();
+        foreach(c in children) {
+            if(c is observance) {
+                result.add(c as observance);
+            }
+        }
+        return result;
+    }
+
+    /** adds an observance. Returns this time zone. */
+    def observe(o: observance) : self { return add_child(o); }
+
+    /** the rules these observances describe (computed once) */
+    def to_zone_source() : custom_zone {
+        if(made == null) {
+            made = new custom_zone(self);
+        }
+        return made!!;
+    }
+}
+
+/**
+ * One STANDARD or DAYLIGHT part of a VTIMEZONE: from `starts()` on (and on every date its RRULE / RDATEs name) the
+ * offset changes from `offset_from()` to `offset_to()`, and the zone is called `tzname()`.
+ */
+class observance base ics_component {
+    observance(kind: string) -> base(kind) {
+    }
+
+    /** a STANDARD observance */
+    static def standard() : observance { return new observance("STANDARD"); }
+    /** a DAYLIGHT observance */
+    static def daylight() : observance { return new observance("DAYLIGHT"); }
+
+    /** true for DAYLIGHT */
+    def is_daylight() : bool { return name == "DAYLIGHT"; }
+    /** TZNAME ("CET", "EDT"), or "" */
+    def tzname() : string { return property("TZNAME") ?: ""; }
+    def tzname(text: string) : self { return set_text("TZNAME", text); }
+    /** TZOFFSETFROM: the offset before the change. Throws ics_exception when missing. */
+    def offset_from() : zone_offset {
+        found : property? = find("TZOFFSETFROM");
+        if(found == null) { throw new ics_exception("ics: the " + name + " observance has no TZOFFSETFROM"); }
+        return found!!.offset();
+    }
+    def offset_from(offset: zone_offset) : self { return put(property.of_offset("TZOFFSETFROM", offset)); }
+    /** TZOFFSETTO: the offset after the change. Throws ics_exception when missing. */
+    def offset_to() : zone_offset {
+        found : property? = find("TZOFFSETTO");
+        if(found == null) { throw new ics_exception("ics: the " + name + " observance has no TZOFFSETTO"); }
+        return found!!.offset();
+    }
+    def offset_to(offset: zone_offset) : self { return put(property.of_offset("TZOFFSETTO", offset)); }
+    /** DTSTART: the first change, as a floating wall clock time in the offset before it. Throws when missing. */
+    def starts() : ics_time {
+        found : ics_time? = time_of("DTSTART");
+        if(found == null) { throw new ics_exception("ics: the " + name + " observance has no DTSTART"); }
+        return found!!;
+    }
+    def starts(at: date_time) : self { return set_time("DTSTART", ics_time.of(at)); }
+    /** adds the yearly rule of the change; the rule is returned */
+    def repeats(rule: recurrence) : recurrence {
+        add(property.of_rule("RRULE", rule));
+        return rule;
+    }
+    /** the RRULEs */
+    def rules() : list<recurrence> {
+        result := new list<recurrence>();
+        foreach(p in all("RRULE")) { result.add(p.rule()); }
+        return result;
+    }
+    /** the RDATEs */
+    def extra_dates() : list<ics_time> {
+        result := new list<ics_time>();
+        foreach(p in all("RDATE")) {
+            foreach(at in p.times()) { result.add(at); }
+        }
+        return result;
+    }
+}
+
+/**
+ * The rules of a VTIMEZONE as a zone_source: the observances are expanded into the moments the offset changes,
+ * as far into the future as a question needs (and at least to 2037), and a moment or a wall clock time is
+ * answered from that list. Before the first change the offset is the TZOFFSETFROM of the earliest observance.
+ */
+class custom_zone : zone_source {
+    private source : timezone;
+    private moments : list<_int64> = new list<_int64>();        // epoch seconds of the changes, sorted
+    private offsets : list<_int64> = new list<_int64>();        // the offset (seconds) from each change on
+    private initial : _int64 = 0;
+    private horizon : _int64 = 0;                               // the last year expanded
+    private have_initial : bool = false;
+
+    custom_zone(source: timezone) {
+        self->source = source;
+        ensure(2037);
+    }
+
+    override def id() : string { return source.tzid(); }
+
+    /** expands the observances up to the end of `year` */
+    private def ensure(year: _int64) {
+        if(year <= horizon) {
+            return;
+        }
+        target : _int64 = year;
+        if(target < 2037) { target = 2037; }
+        moments.clear();
+        offsets.clear();
+        have_initial = false;
+        earliest : _int64 = 0;
+        end_wall : ics_time = ics_time.of(date_time.of(target, 12, 31, 23, 59, 59));
+        foreach(o in source.observances()) {
+            if(!o.has("DTSTART") || !o.has("TZOFFSETFROM") || !o.has("TZOFFSETTO")) {
+                continue;
+            }
+            from_seconds : _int64 = o.offset_from().total_seconds();
+            to_seconds : _int64 = o.offset_to().total_seconds();
+            first : ics_time = o.starts();
+            first_utc : _int64 = first.wall_seconds() - from_seconds;
+            if(!have_initial || first_utc < earliest) {
+                earliest = first_utc;
+                initial = from_seconds;
+                have_initial = true;
+            }
+            made_set := new recurrence_set();
+            made_set.start = first;
+            made_set.date(first);
+            foreach(r in o.rules()) {
+                // UNTIL is in UTC for a zoned start; here the start floats in the FROM offset: move UNTIL to that clock
+                copy : recurrence = recurrence.parse(r.to_string()!!);
+                if(copy.until_at != null && copy.until_at!!.is_utc()) {
+                    copy.until_at = ics_time.of(copy.until_at!!.date_time().plus_seconds(from_seconds));
+                }
+                made_set.rule(copy);
+            }
+            foreach(at in o.extra_dates()) { made_set.date(at); }
+            foreach(at in made_set.between(first, end_wall, true)) {
+                moments.add(at.wall_seconds() - from_seconds);
+                offsets.add(to_seconds);
+            }
+        }
+        // sort the two lists together
+        n : _int64 = moments.size();
+        for(i : _int64 = 1; i < n; i++) {
+            j : _int64 = i;
+            while(j > 0 && moments.at(j - 1) > moments.at(j)) {
+                tm : _int64 = moments.at(j - 1); moments.put(j - 1, moments.at(j)); moments.put(j, tm);
+                to : _int64 = offsets.at(j - 1); offsets.put(j - 1, offsets.at(j)); offsets.put(j, to);
+                j--;
+            }
+        }
+        horizon = target;
+    }
+
+    /** the offset in seconds at the epoch second `s` */
+    private def offset_seconds_at(s: _int64) : _int64 {
+        ensure(date.of_epoch_day(floor_div(s, 86400)).year() + 1);
+        found : _int64 = initial;
+        for(i : _int64 = 0; i < moments.size(); i++) {
+            if(moments.at(i) <= s) {
+                found = offsets.at(i);
+            } else {
+                break;
+            }
+        }
+        return found;
+    }
+
+    private static def floor_div(a: _int64, b: _int64) : _int64 {
+        q : _int64 = a / b;
+        if(a % b != 0 && ((a < 0) != (b < 0))) {
+            q = q - 1;
+        }
+        return q;
+    }
+
+    override def offset_at(at: instant) : zone_offset {
+        return zone_offset.of_total_seconds(offset_seconds_at(at.epoch_second() as _int64));
+    }
+
+    override def to_instant(wall: date_time) : instant {
+        wall_total : _int64 = wall.to_epoch_second(zone_offset.utc);
+        ensure(wall.year() + 1);
+        // the offsets that could apply, the larger (earlier moment) first
+        candidates := new list<_int64>();
+        candidates.add(initial);
+        foreach(o in offsets) {
+            if(!candidates.contains(o)) { candidates.add(o); }
+        }
+        candidates.sort({ a: _int64, b: _int64 -> return b - a; });
+        foreach(o in candidates) {
+            if(offset_seconds_at(wall_total - o) == o) {
+                return instant.of_epoch_second(wall_total - o);
+            }
+        }
+        // a gap: the time does not exist; it moves forward by the gap, so the moment is the wall time read in the offset before
+        before : _int64 = offset_seconds_at(wall_total - initial - 86400);
+        for(i : _int64 = 0; i < moments.size(); i++) {
+            at : _int64 = moments.at(i);
+            prior : _int64 = initial;
+            if(i > 0) { prior = offsets.at(i - 1); }
+            if(wall_total >= at + prior && wall_total < at + offsets.at(i)) {
+                return instant.of_epoch_second(wall_total - prior);
+            }
+        }
+        return instant.of_epoch_second(wall_total - before);
+    }
+
+    /** the moments the offset changes (epoch seconds), as far as expanded */
+    def transitions() : list<_int64> {
+        copy := new list<_int64>();
+        foreach(m in moments) { copy.add(m); }
+        return copy;
+    }
+}

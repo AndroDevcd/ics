@@ -1,0 +1,374 @@
+mod ics;
+
+import ( std.io, std.time )
+
+/**
+ * A component of an iCalendar object (RFC 5545, 3.6): everything between a `BEGIN:NAME` and its `END:NAME` - its
+ * properties in the order of the file and the components inside it. The known ones have their own class
+ * (ics_calendar, event, todo, journal, free_busy, alarm, timezone, observance); an unknown one (`BEGIN:X-THING`) is a
+ * plain component and is written back as it was.
+ *
+ *     c := ics_component.read_one("BEGIN:VEVENT\r\nSUMMARY:Lunch\\, late\r\nUID:1\r\nEND:VEVENT\r\n");
+ *     c.name                            // "VEVENT"
+ *     c.property("SUMMARY")             // "Lunch, late"   (the TEXT escapes undone; null when there is none)
+ *     c.find("UID")!!.value()           // "1"
+ *     c.write()                         // the same text, lines folded, CRLF line ends
+ *
+ * Properties are found by name in any case. `set_text` replaces a property (or adds it); `add` adds one more of
+ * the same name (ATTENDEE, RDATE, CATEGORIES may come several times). Writing keeps the order of the properties
+ * and sorts the parameters of each; `write(true)` sorts the properties by name too, as icalendar does.
+ *
+ * Java's analogue is ical4j's Component, Python's icalendar's Component (a dict of properties with
+ * subcomponents), Go's arran4/golang-ical's ComponentBase.
+ */
+class ics_component {
+    /** the name in upper case: "VEVENT", "VCALENDAR", "X-THING" */
+    name : string;
+    /** the properties in the order of the file */
+    properties : list<property> = new list<property>();
+    /** the components inside this one, in order */
+    children : list<ics_component> = new list<ics_component>();
+    /** the content lines of this component that could not be read, with their line (an event, to-do, journal or free/busy keeps going) */
+    errors : list<string> = new list<string>();
+
+    /** an empty component named `name` */
+    ics_component(name: string) {
+        self->name = io_strings.to_upper(name);
+    }
+
+    // ------------------------------------------------------------------ properties
+
+    /** the first property with this name (any case), or null */
+    def find(name: string) : property? {
+        upper : string = io_strings.to_upper(name);
+        foreach(p in properties) {
+            if(p.name == upper) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    /** every property with this name, in order (a new list) */
+    def all(name: string) : list<property> {
+        upper : string = io_strings.to_upper(name);
+        result := new list<property>();
+        foreach(p in properties) {
+            if(p.name == upper) {
+                result.add(p);
+            }
+        }
+        return result;
+    }
+
+    /** true when the component has a property with this name */
+    def has(name: string) : bool {
+        return find(name) != null;
+    }
+
+    /** the first property's value as TEXT (the escapes undone), or null when there is none; the way to read an X- property */
+    def property(name: string) : string? {
+        found : property? = find(name);
+        if(found == null) {
+            return null;
+        }
+        return found!!.text();
+    }
+
+    /** the first property's value as the file writes it, or null */
+    def raw(name: string) : string? {
+        found : property? = find(name);
+        if(found == null) {
+            return null;
+        }
+        return found!!.value();
+    }
+
+    /** the first property's value as a DATE or DATE-TIME, or null when there is none */
+    def time_of(name: string) : ics_time? {
+        found : property? = find(name);
+        if(found == null) {
+            return null;
+        }
+        return found!!.time();
+    }
+
+    /** adds a property (one more when the name is already there). Returns this component. */
+    def add(p: property) : self {
+        properties.add(p);
+        return self;
+    }
+
+    /** replaces every property of that name by `p` (or adds it). Returns this component. */
+    def put(p: property) : self {
+        index : _int64 = 0 - 1;
+        for(i : _int64 = 0; i < properties.size(); i++) {
+            if(properties.at(i).name == p.name) {
+                if(index < 0) {
+                    index = i;
+                    properties.put(i, p);
+                } else {
+                    properties.remove_at(i);
+                    i--;
+                }
+            }
+        }
+        if(index < 0) {
+            properties.add(p);
+        }
+        return self;
+    }
+
+    /** sets a TEXT property (escaped as it is written). Returns this component. */
+    def set_text(name: string, text: string) : self {
+        return put(property.of_text(name, text));
+    }
+
+    /** sets a property whose value is already in the file's form, with no parameters. Returns this component. */
+    def set_raw(name: string, value: string) : self {
+        return put(property.of_raw(name, value));
+    }
+
+    /** sets a DATE or DATE-TIME property. Returns this component. */
+    def set_time(name: string, at: ics_time) : self {
+        return put(property.of_time(name, at));
+    }
+
+    /** removes every property of that name. Returns this component. */
+    def remove(name: string) : self {
+        upper : string = io_strings.to_upper(name);
+        for(i : _int64 = 0; i < properties.size(); i++) {
+            if(properties.at(i).name == upper) {
+                properties.remove_at(i);
+                i--;
+            }
+        }
+        return self;
+    }
+
+    /** true when the component has no properties and no children */
+    def is_empty() : bool {
+        return properties.size() == 0 && children.size() == 0;
+    }
+
+    // ------------------------------------------------------------------ children
+
+    /** adds a component inside this one. Returns this component. */
+    def add_child(child: ics_component) : self {
+        children.add(child);
+        return self;
+    }
+
+    /** the first child with this name, or null */
+    def child(name: string) : ics_component? {
+        upper : string = io_strings.to_upper(name);
+        foreach(c in children) {
+            if(c.name == upper) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    /** the children with this name (a new list) */
+    def children_named(name: string) : list<ics_component> {
+        upper : string = io_strings.to_upper(name);
+        result := new list<ics_component>();
+        foreach(c in children) {
+            if(c.name == upper) {
+                result.add(c);
+            }
+        }
+        return result;
+    }
+
+    /** this component and every component inside it, at any depth, in file order */
+    def walk() : list<ics_component> {
+        result := new list<ics_component>();
+        collect(result, "");
+        return result;
+    }
+
+    /** the components named `name` at any depth inside this one (this one included when its name matches) */
+    def walk(name: string) : list<ics_component> {
+        result := new list<ics_component>();
+        collect(result, io_strings.to_upper(name));
+        return result;
+    }
+
+    private def collect(into: list<ics_component>, wanted: string) {
+        // without recursion, so that a deeply nested file cannot exhaust the stack
+        stack := new list<ics_component>();
+        stack.add(self);
+        while(stack.size() > 0) {
+            c : ics_component = stack.pop_last();
+            if(wanted == "" || c.name == wanted) {
+                into.add(c);
+            }
+            for(i : _int64 = c.children.size() - 1; i >= 0; i--) {
+                stack.add(c.children.at(i));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ reading
+
+    /**
+     * The components of a text (several when the text has several at the top). Lines are unfolded; the names
+     * of properties and components are read in any case; a VCALENDAR becomes a calendar, a VEVENT an event, and
+     * so on. Throws ics_exception for an END without its BEGIN, a BEGIN never ended, a property outside any
+     * component (X-COMMENT after the end is forgiven), or a content line that cannot be split.
+     */
+    static def read_all(text: string) : list<ics_component> {
+        lines : list<string> = content_line.unfold(text);
+        stack := new list<ics_component>();
+        done := new list<ics_component>();
+        for(i : _int64 = 0; i < lines.size(); i++) {
+            line : string = lines.at(i);
+            parsed : content_line = new content_line("", new parameters(), "");
+            try {
+                parsed = content_line.parse(line);
+            } catch(e: ics_exception) {
+                // inside an event, to-do, journal or free/busy the bad line is recorded and skipped, as icalendar does
+                if(stack.size() > 0 && (stack.last() is scheduled || stack.last() is free_busy)) {
+                    stack.last().errors.add("line " + io_strings.int_to_string(i + 1) + ": " + e.get_message());
+                    continue;
+                }
+                throw new ics_exception("ics: line " + io_strings.int_to_string(i + 1) + ": " + e.get_message(), i + 1);
+            }
+            upper : string = io_strings.to_upper(parsed.name);
+            if(upper == "BEGIN") {
+                kind : string = io_strings.to_upper(io_strings.trim(parsed.value));
+                try {
+                    content_line.check_token(kind);
+                } catch(e: ics_exception) {
+                    throw new ics_exception("ics: line " + io_strings.int_to_string(i + 1) + ": the component name must be a valid token: \"" + parsed.value + "\"", i + 1);
+                }
+                stack.add(make(kind));
+            } else if(upper == "END") {
+                if(stack.size() == 0) {
+                    throw new ics_exception("ics: line " + io_strings.int_to_string(i + 1) + ": END encountered without an accompanying BEGIN", i + 1);
+                }
+                finished : ics_component = stack.pop_last();
+                kind : string = io_strings.to_upper(io_strings.trim(parsed.value));
+                if(kind != finished.name) {
+                    throw new ics_exception("ics: line " + io_strings.int_to_string(i + 1) + ": END:" + kind + " closes BEGIN:" + finished.name, i + 1);
+                }
+                if(stack.size() == 0) {
+                    done.add(finished);
+                } else {
+                    stack.last().children.add(finished);
+                }
+            } else {
+                if(stack.size() == 0) {
+                    if(upper == "X-COMMENT") {
+                        continue;
+                    }
+                    throw new ics_exception("ics: line " + io_strings.int_to_string(i + 1) + ": the property \"" + parsed.name + "\" does not have a parent component", i + 1);
+                }
+                stack.last().properties.add(new property(upper, parsed.params, parsed.value));
+            }
+        }
+        if(stack.size() > 0) {
+            throw new ics_exception("ics: BEGIN:" + stack.last().name + " is never ended");
+        }
+        return done;
+    }
+
+    /** the one component of a text. Throws ics_exception when the text has none or several. */
+    static def read_one(text: string) : ics_component {
+        found : list<ics_component> = read_all(text);
+        if(found.size() != 1) {
+            throw new ics_exception("ics: expected one component, found " + io_strings.int_to_string(found.size()));
+        }
+        return found.at(0);
+    }
+
+    /** an empty component of the class that fits the name */
+    static def make(kind: string) : ics_component {
+        when(kind) {
+            "VCALENDAR" -> { return ics_calendar.bare(); }
+            "VEVENT" -> { return new event(); }
+            "VTODO" -> { return new todo(); }
+            "VJOURNAL" -> { return new journal(); }
+            "VFREEBUSY" -> { return new free_busy(); }
+            "VALARM" -> { return new alarm(); }
+            "VTIMEZONE" -> { return new timezone(); }
+            "STANDARD", "DAYLIGHT" -> { return new observance(kind); }
+            else -> { return new ics_component(kind); }
+        }
+    }
+
+    // ------------------------------------------------------------------ writing
+
+    /** the component as iCalendar text: BEGIN, the properties (folded, CRLF), the children, END */
+    def write() : string {
+        return write(false);
+    }
+
+    /** the same; `sorted` writes the properties sorted by name (icalendar's order) instead of their own */
+    def write(sorted: bool) : string {
+        buf := new char_buffer(512);
+        write_into(buf, sorted);
+        return buf.build();
+    }
+
+    /** the text, see write */
+    def to_ical() : string {
+        return write(false);
+    }
+
+    private def write_into(buf: char_buffer, sorted: bool) {
+        buf.append("BEGIN:").append(name).append("\r\n");
+        order := new list<property>();
+        foreach(p in properties) { order.add(p); }
+        if(sorted) {
+            order.sort({ a: property, b: property -> return io_strings.compare(a.to_line(true), b.to_line(true)); });
+        }
+        foreach(p in order) {
+            buf.append(p.to_ical()).append("\r\n");
+        }
+        foreach(c in children) {
+            c.write_into(buf, sorted);
+        }
+        buf.append("END:").append(name).append("\r\n");
+    }
+
+    override def to_string() : string? {
+        return write(false);
+    }
+
+    /** true when the other component has the same name, the same properties and the same children, in any order */
+    def same_as(other: ics_component) : bool {
+        if(name != other.name || properties.size() != other.properties.size() || children.size() != other.children.size()) {
+            return false;
+        }
+        used := new _int64[other.properties.size()];
+        foreach(p in properties) {
+            found : bool = false;
+            for(i : _int64 = 0; i < other.properties.size() && !found; i++) {
+                if(used[i] == 0 && p.same_as(other.properties.at(i))) {
+                    used[i] = 1;
+                    found = true;
+                }
+            }
+            if(!found) {
+                return false;
+            }
+        }
+        taken := new _int64[other.children.size()];
+        foreach(c in children) {
+            found : bool = false;
+            for(i : _int64 = 0; i < other.children.size() && !found; i++) {
+                if(taken[i] == 0 && c.same_as(other.children.at(i))) {
+                    taken[i] = 1;
+                    found = true;
+                }
+            }
+            if(!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+}

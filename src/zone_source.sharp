@@ -1,0 +1,116 @@
+mod ics;
+
+import ( std.io, std.time )
+
+/**
+ * Where the offsets of a TZID come from: the rules a zoned ics_time needs to become a moment. Two kinds exist:
+ * database_zone wraps a zone of std.time's bundled IANA database (the TZID is an IANA name such as
+ * "Europe/Vienna", or a Windows name such as "W. Europe Standard Time", which the database maps), and
+ * custom_zone is built from a VTIMEZONE component of the file when the database does not know the name.
+ * `ics_calendar.zone(tzid)` picks one; `zone_source.of(tzid)` asks the database alone.
+ *
+ *     source := zone_source.of("Europe/Vienna")!!;
+ *     source.to_instant(date_time.of(2012, 2, 13, 10, 0)).to_string()     // "2012-02-13T09:00:00Z"
+ *     source.offset_at(instant.parse("2012-07-01T00:00:00Z")).to_string()   // "+02:00"
+ */
+interface zone_source {
+    /** the TZID this source answers for */
+    def id() : string;
+    /** the offset from UTC in force at this moment */
+    def offset_at(at: instant) : zone_offset;
+    /**
+     * the moment the wall clock `wall` names in this zone: at an overlap the earlier of the two, in a gap the time
+     * moved forward by the gap (the rules of java.time and of std.time's zoned_date_time)
+     */
+    def to_instant(wall: date_time) : instant;
+}
+
+/** the helpers around zone sources that need no calendar */
+class zone_sources {
+    /**
+     * The database's zone for a TZID, or null when the database has no such zone: an IANA name ("Europe/Vienna"),
+     * a Windows name ("Eastern Standard Time", mapped by the CLDR table), "UTC"/"GMT", or an offset ("+02:00").
+     * A TZID with a prefix, as Apple and Outlook write them ("/freeassociation.sourceforge.net/Europe/Vienna",
+     * "/mozilla.org/20050126_1/Europe/Vienna"), is looked up by its last two parts.
+     */
+    static def of(tzid: string) : zone_source? {
+        found : zone_id? = find(tzid);
+        if(found == null) {
+            return null;
+        }
+        return new database_zone(tzid, found!!);
+    }
+
+    private static def find(tzid: string) : zone_id? {
+        if(tzid == "") {
+            return null;
+        }
+        if(zone_id.is_valid(tzid)) {
+            return zone_id.of(tzid);
+        }
+        mapped : string? = zone_database.windows_zone(tzid);
+        if(mapped != null) {
+            return zone_id.of(mapped!!);
+        }
+        // "/some.vendor/path/Europe/Vienna": the last two parts, then the last one
+        parts : list<string> = io_strings.split(tzid, '/');
+        if(parts.size() >= 2) {
+            tail : string = parts.at(parts.size() - 2) + "/" + parts.at(parts.size() - 1);
+            if(zone_id.is_valid(tail)) {
+                return zone_id.of(tail);
+            }
+            if(parts.size() >= 3) {
+                tail = parts.at(parts.size() - 3) + "/" + tail;
+                if(zone_id.is_valid(tail)) {
+                    return zone_id.of(tail);
+                }
+            }
+            last : string = parts.at(parts.size() - 1);
+            if(zone_id.is_valid(last)) {
+                return zone_id.of(last);
+            }
+        }
+        return null;
+    }
+}
+
+/** a TZID answered by std.time's bundled time zone database (see zone_source) */
+class database_zone : zone_source {
+    private tzid : string;
+    private zone : zone_id;
+
+    database_zone(tzid: string, zone: zone_id) {
+        self->tzid = tzid;
+        self->zone = zone;
+    }
+
+    /** the zone of the database behind this TZID */
+    def zone_id() : zone_id { return zone; }
+
+    override def id() : string { return tzid; }
+
+    override def offset_at(at: instant) : zone_offset {
+        return zone.rules().offset_at(at);
+    }
+
+    override def to_instant(wall: date_time) : instant {
+        return zoned_date_time.of(wall, zone).to_instant();
+    }
+}
+
+/** a TZID that is a fixed offset for all time (a VTIMEZONE with one observance and no rule, or an unknown zone taken as UTC) */
+class fixed_zone : zone_source {
+    private tzid : string;
+    private offset : zone_offset;
+
+    fixed_zone(tzid: string, offset: zone_offset) {
+        self->tzid = tzid;
+        self->offset = offset;
+    }
+
+    override def id() : string { return tzid; }
+
+    override def offset_at(at: instant) : zone_offset { return offset; }
+
+    override def to_instant(wall: date_time) : instant { return wall.to_instant(offset); }
+}

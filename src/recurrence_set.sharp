@@ -1,0 +1,406 @@
+mod ics;
+
+import ( std.io, std.time )
+
+/** something that gives moments in order: a recurrence_iterator, a sorted list, a recurrence_set's merge */
+interface occurrence_source {
+    /** the next moment, or null when there are no more */
+    def next() : ics_time?;
+}
+
+/** the moments of a list, sorted, one by one */
+class list_source : occurrence_source {
+    private items : list<ics_time> = new list<ics_time>();
+    private at : _int64 = 0;
+
+    list_source(moments: list<ics_time>) {
+        foreach(m in moments) { items.add(m); }
+        items.sort({ a: ics_time, b: ics_time -> return a.wall_seconds() - b.wall_seconds(); });
+    }
+
+    override def next() : ics_time? {
+        if(at >= items.size()) {
+            return null;
+        }
+        found : ics_time = items.at(at);
+        at++;
+        return found;
+    }
+}
+
+/**
+ * The recurrence set of RFC 5545 (3.8.5): the occurrences of one component - its DTSTART, every RRULE and RDATE
+ * joined, every EXRULE and EXDATE taken out, doubles counted once, in order. A port of python-dateutil's rruleset
+ * and of the reader rrulestr.
+ *
+ *     set := recurrence_set.of(ics_time.parse("19970902T090000"))
+ *         .rule(recurrence.parse("FREQ=YEARLY;COUNT=6;BYDAY=TU,TH"))
+ *         .exclude(ics_time.parse("19970904T090000"));
+ *     set.all(100)                           // 1997-09-02, 09-09, 09-11, 09-16, 09-18
+ *     set.between(from, to, true)            // the ones in a window
+ *
+ *     set := recurrence_set.parse("DTSTART:19970902T090000\nRRULE:FREQ=YEARLY;COUNT=3\nEXDATE:19980902T090000");
+ *
+ * Moments compare by their wall clock here (an EXDATE strikes an occurrence that shows the same wall time); the
+ * event turns values of other zones into the start's wall clock before it builds its set. A rule's UNTIL that is
+ * in UTC while the start is in a zone is moved to that zone's wall clock when the set knows the zone (`zone(..)`).
+ *
+ * Java's analogue is ical4j's `Recur.getDates` with the RDATE / EXDATE lists, Python's dateutil.rruleset.
+ */
+class recurrence_set {
+    /** the start (DTSTART): the first instance, and what the rules count from; null when only dates were given */
+    start : ics_time? = null;
+    rules : list<recurrence> = new list<recurrence>();
+    exclusion_rules : list<recurrence> = new list<recurrence>();
+    dates : list<ics_time> = new list<ics_time>();
+    exclusions : list<ics_time> = new list<ics_time>();
+    private zone_rules : zone_source? = null;
+
+    /** an empty set */
+    recurrence_set() {
+    }
+
+    /** a set with this start */
+    static def of(start: ics_time) : recurrence_set {
+        made := new recurrence_set();
+        made.start = start;
+        return made;
+    }
+
+    /** sets the start. Returns this set. */
+    def starting(at: ics_time) : self {
+        start = at;
+        return self;
+    }
+
+    /** adds a rule (RRULE). Returns this set. */
+    def rule(r: recurrence) : self {
+        rules.add(r);
+        return self;
+    }
+
+    /** adds a rule whose occurrences are taken out (EXRULE). Returns this set. */
+    def exclude_rule(r: recurrence) : self {
+        exclusion_rules.add(r);
+        return self;
+    }
+
+    /** adds one date (RDATE). Returns this set. */
+    def date(at: ics_time) : self {
+        dates.add(at);
+        return self;
+    }
+
+    /** takes one date out (EXDATE). Returns this set. */
+    def exclude(at: ics_time) : self {
+        exclusions.add(at);
+        return self;
+    }
+
+    /** the zone of the start, for a rule whose UNTIL is in UTC. Returns this set. */
+    def zone(source: zone_source?) : self {
+        zone_rules = source;
+        return self;
+    }
+
+    /** UNTIL on the start's wall clock: a UTC UNTIL of a zoned start is converted when the zone is known */
+    private def until_wall(r: recurrence, from: ics_time) : ics_time? {
+        until : ics_time? = r.until_at;
+        if(until == null) {
+            return null;
+        }
+        if(from.has_zone() && until!!.is_utc() && zone_rules != null) {
+            moment : instant = until!!.to_instant(null);
+            offset : zone_offset = zone_rules!!.offset_at(moment);
+            return ics_time.of_zone(date_time.of_instant(moment, offset), from.zone()!!);
+        }
+        return until;
+    }
+
+    /** the merge of every source, exclusions applied, in order */
+    def occurrences() : occurrence_source {
+        sources := new list<occurrence_source>();
+        if(dates.size() > 0) {
+            sources.add(new list_source(dates));
+        }
+        if(rules.size() > 0 && start == null) {
+            throw new ics_exception("ics: a recurrence rule needs a start (DTSTART)");
+        }
+        foreach(r in rules) {
+            sources.add(r.occurrences(start!!, until_wall(r, start!!)));
+        }
+        taken := new list<occurrence_source>();
+        if(exclusions.size() > 0) {
+            taken.add(new list_source(exclusions));
+        }
+        foreach(r in exclusion_rules) {
+            taken.add(r.occurrences(start!!, until_wall(r, start!!)));
+        }
+        return new set_iterator(sources, taken);
+    }
+
+    /** the occurrences from `from` to `to`; both ends count when `inclusive`, neither when not */
+    def between(from: ics_time, to: ics_time, inclusive: bool) : list<ics_time> {
+        result := new list<ics_time>();
+        it : occurrence_source = occurrences();
+        while(true) {
+            at : ics_time? = it.next();
+            if(at == null) {
+                break;
+            }
+            if(inclusive) {
+                if(at!! > to) { break; }
+                if(at!! >= from) { result.add(at!!); }
+            } else {
+                if(at!! >= to) { break; }
+                if(at!! > from) { result.add(at!!); }
+            }
+        }
+        return result;
+    }
+
+    /** the first `limit` occurrences (fewer when the set ends) */
+    def first(limit: _int64) : list<ics_time> {
+        result := new list<ics_time>();
+        it : occurrence_source = occurrences();
+        while(result.size() < limit) {
+            at : ics_time? = it.next();
+            if(at == null) {
+                break;
+            }
+            result.add(at!!);
+        }
+        return result;
+    }
+
+    /** every occurrence of a set that ends; throws ics_exception when there are more than `limit` */
+    def all(limit: _int64) : list<ics_time> {
+        result := first(limit + 1);
+        if(result.size() > limit) {
+            throw new ics_exception("ics: the recurrence set has more than " + io_strings.int_to_string(limit) + " occurrences");
+        }
+        return result;
+    }
+
+    /** how many occurrences there are in all (a set that never ends throws after a million) */
+    def count() : _int64 {
+        return all(1000000).size();
+    }
+
+    /** the last occurrence before `at` (or at it, when `inclusive`), null when there is none */
+    def before(at: ics_time, inclusive: bool) : ics_time? {
+        last : ics_time? = null;
+        it : occurrence_source = occurrences();
+        while(true) {
+            found : ics_time? = it.next();
+            if(found == null) {
+                break;
+            }
+            if(inclusive) {
+                if(found!! > at) { break; }
+            } else {
+                if(found!! >= at) { break; }
+            }
+            last = found;
+        }
+        return last;
+    }
+
+    /** the first occurrence after `at` (or at it, when `inclusive`), null when there is none */
+    def after(at: ics_time, inclusive: bool) : ics_time? {
+        it : occurrence_source = occurrences();
+        while(true) {
+            found : ics_time? = it.next();
+            if(found == null) {
+                return null;
+            }
+            if(inclusive) {
+                if(found!! >= at) { return found; }
+            } else {
+                if(found!! > at) { return found; }
+            }
+        }
+        return null;
+    }
+
+    /** up to `limit` occurrences after `at` (or from it, when `inclusive`) */
+    def after(at: ics_time, inclusive: bool, limit: _int64) : list<ics_time> {
+        result := new list<ics_time>();
+        it : occurrence_source = occurrences();
+        while(result.size() < limit) {
+            found : ics_time? = it.next();
+            if(found == null) {
+                break;
+            }
+            if((inclusive && found!! >= at) || (!inclusive && found!! > at)) {
+                result.add(found!!);
+            }
+        }
+        return result;
+    }
+
+    /** true when `at` is one of the occurrences */
+    def contains(at: ics_time) : bool {
+        it : occurrence_source = occurrences();
+        while(true) {
+            found : ics_time? = it.next();
+            if(found == null) {
+                return false;
+            }
+            if(found!! == at) {
+                return true;
+            }
+            if(found!! > at) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------ text
+
+    /**
+     * Reads the lines of a recurrence as dateutil's rrulestr does: `DTSTART`, `RRULE`, `RDATE`, `EXRULE` and
+     * `EXDATE` content lines (folded lines are unfolded, blanks around a line are dropped, several on one line may be
+     * separated by blanks, the names in any case), or a bare rule (`FREQ=DAILY;COUNT=3`). `start` is the DTSTART
+     * when the text has none (null: none). Throws ics_exception for another property, a DTSTART with several
+     * values, a bad rule or date.
+     */
+    static def parse(text: string, start: ics_time?) : recurrence_set {
+        made := new recurrence_set();
+        made.start = start;
+        items := new list<string>();
+        foreach(line in content_line.unfold(text)) {
+            trimmed : string = io_strings.trim(line);
+            if(trimmed == "") {
+                continue;
+            }
+            // several properties on one line, separated by blanks
+            foreach(piece in io_strings.split(trimmed, ' ')) {
+                if(piece != "") {
+                    items.add(piece);
+                }
+            }
+        }
+        foreach(item in items) {
+            if(io_strings.index_of(item, ':') < 0) {
+                made.rules.add(recurrence.parse(item));
+                continue;
+            }
+            parsed : content_line = content_line.parse(item);
+            name : string = io_strings.to_upper(parsed.name);
+            zone : string? = parsed.params.value("TZID");
+            when(name) {
+                "RRULE" -> {
+                    foreach(key in parsed.params.keys()) {
+                        if(!key.starts_with("X-")) {
+                            throw new ics_exception("ics: unsupported RRULE parameter: " + key);
+                        }
+                    }
+                    made.rules.add(recurrence.parse(parsed.value));
+                }
+                "EXRULE" -> {
+                    if(parsed.params.size() > 0) {
+                        throw new ics_exception("ics: unsupported EXRULE parameter: " + parsed.params.keys().at(0));
+                    }
+                    made.exclusion_rules.add(recurrence.parse(parsed.value));
+                }
+                "RDATE" -> {
+                    foreach(at in new property(name, parsed.params, parsed.value).times()) { made.dates.add(at); }
+                }
+                "EXDATE" -> {
+                    foreach(at in new property(name, parsed.params, parsed.value).times()) { made.exclusions.add(at); }
+                }
+                "DTSTART" -> {
+                    values : list<ics_time> = new property(name, parsed.params, parsed.value).times();
+                    if(values.size() != 1) {
+                        throw new ics_exception("ics: multiple DTSTART values specified: " + parsed.value);
+                    }
+                    made.start = values.at(0);
+                }
+                else -> {
+                    throw new ics_exception("ics: unsupported property: " + name);
+                }
+            }
+        }
+        if(made.rules.size() > 0 || made.exclusion_rules.size() > 0) {
+            if(made.start == null) {
+                throw new ics_exception("ics: a recurrence rule needs a start (DTSTART)");
+            }
+            foreach(r in made.rules) {
+                check_until(r, made.start!!);
+            }
+        }
+        return made;
+    }
+
+    /** the same, without a start of its own */
+    static def parse(text: string) : recurrence_set {
+        return parse(text, null);
+    }
+
+    /** RFC 5545 3.3.10: with a start in UTC or a zone, UNTIL must be in UTC; with a floating start, UNTIL must float */
+    private static def check_until(r: recurrence, start: ics_time) {
+        until : ics_time? = r.until_at;
+        if(until == null || until!!.is_date()) {
+            return;
+        }
+        aware_start : bool = start.is_utc() || start.has_zone();
+        if(aware_start != until!!.is_utc()) {
+            throw new ics_exception("ics: RRULE UNTIL values must be specified in UTC when DTSTART is timezone-aware (" + r.to_string()!! + ")");
+        }
+    }
+}
+
+/** the merge of several sources with exclusions, in order and without doubles (dateutil's rruleset._iter) */
+class set_iterator : occurrence_source {
+    private sources : list<occurrence_source>;
+    private heads : list<ics_time?> = new list<ics_time?>();
+    private taken : list<occurrence_source>;
+    private taken_heads : list<ics_time?> = new list<ics_time?>();
+    private last : ics_time? = null;
+
+    set_iterator(sources: list<occurrence_source>, taken: list<occurrence_source>) {
+        self->sources = sources;
+        self->taken = taken;
+        foreach(s in sources) { heads.add(s.next()); }
+        foreach(s in taken) { taken_heads.add(s.next()); }
+    }
+
+    override def next() : ics_time? {
+        while(true) {
+            best : _int64 = 0 - 1;
+            for(i : _int64 = 0; i < heads.size(); i++) {
+                head : ics_time? = heads.at(i);
+                if(head == null) {
+                    continue;
+                }
+                if(best < 0 || head!! < heads.at(best)!!) {
+                    best = i;
+                }
+            }
+            if(best < 0) {
+                return null;
+            }
+            value : ics_time = heads.at(best)!!;
+            heads.put(best, sources.at(best).next());
+            if(last != null && last!! == value) {
+                continue;
+            }
+            last = value;
+            excluded : bool = false;
+            for(j : _int64 = 0; j < taken_heads.size(); j++) {
+                while(taken_heads.at(j) != null && taken_heads.at(j)!! < value) {
+                    taken_heads.put(j, taken.at(j).next());
+                }
+                if(taken_heads.at(j) != null && taken_heads.at(j)!! == value) {
+                    excluded = true;
+                }
+            }
+            if(!excluded) {
+                return value;
+            }
+        }
+        return null;
+    }
+}

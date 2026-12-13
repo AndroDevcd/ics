@@ -1,0 +1,463 @@
+mod ics;
+
+import ( std.io )
+
+/**
+ * One content line of an iCalendar file (RFC 5545, 3.1): `NAME;PARAM=value:value`, and the rules of the line
+ * syntax - folding at 75 octets, unfolding, the TEXT escapes, quoting.
+ *
+ *     line := content_line.parse("ATTENDEE;CN=Max Rasmussen;ROLE=REQ-PARTICIPANT:MAILTO:maxm@example.com");
+ *     line.name                             // "ATTENDEE"
+ *     line.params.value("CN")               // "Max Rasmussen"
+ *     line.value                            // "MAILTO:maxm@example.com"  (as written: TEXT escapes are not undone)
+ *     line.to_string()                      // ATTENDEE;CN="Max Rasmussen";ROLE=REQ-PARTICIPANT:MAILTO:maxm@example.com
+ *
+ *     content_line.unfold("A faked\r\n  long line\r\n")        // ["A faked long line"]
+ *     content_line.fold("x" * 100)                              // 74 characters, "\r\n ", the rest
+ *     content_line.escape("a, b; c\nd")                         // a\, b\; c\nd
+ *     content_line.unescape("a\\, b")                           // a, b
+ *
+ * The parser forgives what icalendar forgives: white space around `;` and `=` and inside a name, a parameter
+ * value in quotes with `\"` inside, lower case names (kept as written in `name`). Folding counts UTF-8 bytes and
+ * never splits a character, nor a `\` or `^` from what it escapes.
+ */
+class content_line {
+    /** the name as written ("DTSTART", "dtstart") */
+    name : string;
+    /** the parameters */
+    params : parameters;
+    /** the value after the colon, exactly as written (escapes and all) */
+    value : string;
+
+    /** a line from its parts */
+    content_line(name: string, parameters: parameters, value: string) {
+        self->name = name;
+        self->params = parameters;
+        self->value = value;
+    }
+
+    // ------------------------------------------------------------------ the lines of a text
+
+    /**
+     * The content lines of a text: a line break followed by a space or a tab continues the line before (also
+     * when empty lines come between), empty lines are dropped. Line breaks are CRLF or a lone LF.
+     */
+    static def unfold(text: string) : list<string> {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        lines := new list<string>();
+        buf := new char_buffer(128);
+        i : _int64 = 0;
+        // a BOM in front is skipped
+        if(n >= 3 && (d[0] & 255) == 0xEF && (d[1] & 255) == 0xBB && (d[2] & 255) == 0xBF) {
+            i = 3;
+        }
+        while(i < n) {
+            c : _int64 = d[i];
+            if(c == '\r' || c == '\n') {
+                // the run of line breaks, then: a space or tab continues, anything else ends the line
+                j : _int64 = i;
+                while(j < n && (d[j] == '\r' || d[j] == '\n')) {
+                    j++;
+                }
+                if(j < n && (d[j] == ' ' || d[j] == '\t')) {
+                    i = j + 1;
+                    continue;
+                }
+                if(buf.length() > 0) {
+                    lines.add(buf.build());
+                    buf.clear();
+                }
+                i = j;
+                continue;
+            }
+            buf.append_char(c);
+            i++;
+        }
+        if(buf.length() > 0) {
+            lines.add(buf.build());
+        }
+        return lines;
+    }
+
+    /** how many bytes the UTF-8 character that starts with `lead` has */
+    private static def char_size(lead: _int64) : _int64 {
+        b : _int64 = lead & 255;
+        if(b >= 0xF0) { return 4; }
+        if(b >= 0xE0) { return 3; }
+        if(b >= 0xC0) { return 2; }
+        return 1;
+    }
+
+    /** a line folded so that no physical line is longer than 75 octets: `limit` is 75 */
+    static def fold(line: string) : string {
+        return fold(line, 75);
+    }
+
+    /**
+     * A line folded at `limit` octets, the parts joined by CRLF and a space (the space counts to the next part).
+     * A UTF-8 character is never split; a `\` or `^` is not left at the end of a part, so an escape stays whole.
+     * Throws ics_exception when the line has a line break in it.
+     */
+    static def fold(line: string, limit: _int64) : string {
+        d : _int8[] = line.data!!;
+        n : _int64 = sizeof(d);
+        for(i : _int64 = 0; i < n; i++) {
+            if(d[i] == '\n') {
+                throw new ics_exception("ics: a content line cannot contain a line break: \"" + line + "\"");
+            }
+        }
+        if(n < limit) {
+            return line;
+        }
+        buf := new char_buffer(n + 16);
+        count : _int64 = 0;           // bytes on the current physical line
+        part_start : _int64 = 0;      // where the current part began in `d`
+        i : _int64 = 0;
+        while(i < n) {
+            size : _int64 = char_size(d[i]);
+            if(count > 0 && count + size >= limit) {
+                // keep an escaping \ or ^ with what follows it
+                cut : _int64 = i;
+                if(i - part_start > 1 && (d[i - 1] == 92 || d[i - 1] == '^')) {
+                    cut = i - 1;
+                }
+                buf.append_range(d, part_start, cut);
+                buf.append("\r\n ");
+                part_start = cut;
+                count = i - cut;
+            }
+            count += size;
+            i += size;
+        }
+        buf.append_range(d, part_start, n);
+        return buf.build();
+    }
+
+    // ------------------------------------------------------------------ one line
+
+    /** the name as a token: letters, digits, `-`, `_` and `.` only. Throws ics_exception. */
+    static def check_token(name: string) {
+        d : _int8[] = name.data!!;
+        n : _int64 = sizeof(d);
+        ok : bool = n > 0;
+        for(i : _int64 = 0; i < n && ok; i++) {
+            c : _int64 = d[i];
+            if(!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+                ok = false;
+            }
+        }
+        if(!ok) {
+            throw new ics_exception("ics: \"" + name + "\" is not a valid name (letters, digits, '-', '_' and '.')");
+        }
+    }
+
+    /**
+     * true when the quote at `at` closes its quoted section: nothing but blanks, or `; : ,`, or the end follows it
+     * (then a backslash before it was a plain backslash); otherwise it is an escaped quote inside the value
+     */
+    private static def closes_quotes(d: _int8[], at: _int64) : bool {
+        for(j : _int64 = at + 1; j < sizeof(d); j++) {
+            c : _int64 = d[j];
+            if(c == ' ' || c == '\t') {
+                continue;
+            }
+            return c == ';' || c == ':' || c == ',';
+        }
+        return true;
+    }
+
+    /**
+     * Splits the line into its name, parameters and value. The value is left as written. Throws ics_exception
+     * for a line without a name, with an empty parameter section (`k;:v`) or with a bad parameter.
+     */
+    static def parse(line: string) : content_line {
+        d : _int8[] = line.data!!;
+        n : _int64 = sizeof(d);
+        name_end : _int64 = 0 - 1;
+        colon : _int64 = 0 - 1;
+        in_quotes : bool = false;
+        escaped : bool = false;
+        for(i : _int64 = 0; i < n && colon < 0; i++) {
+            c : _int64 = d[i];
+            if(escaped) {
+                escaped = false;
+                if(c == '"' && in_quotes && closes_quotes(d, i)) {
+                    in_quotes = false;
+                }
+            } else if(c == 92) {
+                escaped = true;
+            } else if(c == '"') {
+                in_quotes = !in_quotes;
+            } else if(!in_quotes && (c == ':' || c == ';')) {
+                if(name_end < 0) {
+                    name_end = i;
+                }
+                if(c == ':') {
+                    colon = i;
+                }
+            }
+        }
+        if(colon < 0) {
+            colon = n;
+        }
+        if(name_end <= 0) {
+            throw new ics_exception("ics: content line could not be parsed into parts: \"" + line + "\"");
+        }
+        name : string = remove_blanks(line.substring(0, name_end));
+        try {
+            check_token(name);
+        } catch(e: ics_exception) {
+            throw new ics_exception("ics: content line could not be parsed into parts: \"" + line + "\": " + e.get_message());
+        }
+        params := new parameters();
+        if(name_end < colon) {
+            if(name_end + 1 == colon) {
+                throw new ics_exception("ics: content line could not be parsed into parts: \"" + line + "\": empty parameters");
+            }
+            try {
+                params = parameters.parse(trim_around_delimiters(line.substring(name_end + 1, colon)));
+            } catch(e: ics_exception) {
+                throw new ics_exception("ics: content line could not be parsed into parts: \"" + line + "\": " + e.get_message());
+            }
+        }
+        value : string = "";
+        if(colon < n) {
+            value = line.substring(colon + 1, n);
+        }
+        return new content_line(name, params, value);
+    }
+
+    /** a name without the blanks careless writers put in it ("REFRESH - INTERVAL") */
+    private static def remove_blanks(name: string) : string {
+        d : _int8[] = name.data!!;
+        buf := new char_buffer(sizeof(d));
+        for(i : _int64 = 0; i < sizeof(d); i++) {
+            if(d[i] != ' ' && d[i] != '\t') {
+                buf.append_char(d[i]);
+            }
+        }
+        return buf.build();
+    }
+
+    /** blanks around `;` and `=` outside quotes are dropped, as are blanks at both ends */
+    private static def trim_around_delimiters(text: string) : string {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        buf := new char_buffer(n);
+        pending : _int64 = 0;         // blanks not yet written
+        in_quotes : bool = false;
+        escaped : bool = false;
+        last_delimiter : bool = false;
+        for(i : _int64 = 0; i < n; i++) {
+            c : _int64 = d[i];
+            if(escaped) {
+                for(k : _int64 = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
+                pending = 0;
+                buf.append_char(c);
+                escaped = false;
+                last_delimiter = false;
+                continue;
+            }
+            if(c == 92) {
+                for(k : _int64 = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
+                pending = 0;
+                buf.append_char(c);
+                escaped = true;
+                last_delimiter = false;
+                continue;
+            }
+            if(c == '"') {
+                in_quotes = !in_quotes;
+                for(k : _int64 = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
+                pending = 0;
+                buf.append_char(c);
+                last_delimiter = false;
+                continue;
+            }
+            if(!in_quotes && (c == ' ' || c == '\t')) {
+                pending++;
+                continue;
+            }
+            if(!in_quotes && (c == ';' || c == '=')) {
+                pending = 0;
+                while(buf.length() > 0 && (buf.last() == ' ' || buf.last() == '\t')) {
+                    buf.drop_last();
+                }
+                buf.append_char(c);
+                last_delimiter = true;
+                continue;
+            }
+            for(k : _int64 = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
+            pending = 0;
+            buf.append_char(c);
+            last_delimiter = false;
+        }
+        return io_strings.trim(buf.build());
+    }
+
+    /** the line as text: name, the parameters (sorted) when there are any, a colon, the value; not folded */
+    override def to_string() : string? {
+        return to_text(true);
+    }
+
+    /** the line as text; `sorted` says whether the parameters are written sorted or in their own order */
+    def to_text(sorted: bool) : string {
+        text : string = params.to_ical(sorted);
+        if(text == "") {
+            return name + ":" + value;
+        }
+        return name + ";" + text + ":" + value;
+    }
+
+    // ------------------------------------------------------------------ splitting at delimiters
+
+    /** the index of the first `ch` outside double quotes (a `\` protects the next character), or -1 */
+    static def index_outside_quotes(text: string, ch: _int64) : _int64 {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        in_quotes : bool = false;
+        for(i : _int64 = 0; i < n; i++) {
+            c : _int64 = d[i];
+            if(c == 92 && i + 1 < n) {
+                if(in_quotes && d[i + 1] == '"' && closes_quotes(d, i + 1)) {
+                    in_quotes = false;
+                }
+                i++;
+                continue;
+            }
+            if(c == '"') {
+                in_quotes = !in_quotes;
+            } else if(!in_quotes && c == ch) {
+                return i;
+            }
+        }
+        return 0 - 1;
+    }
+
+    /** `text` split at every `sep` outside double quotes (an escaped one does not count); the quotes stay in the parts */
+    static def split_quoted(text: string, sep: _int64) : list<string> {
+        result := new list<string>();
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        if(n == 0) {
+            return result;
+        }
+        start : _int64 = 0;
+        in_quotes : bool = false;
+        for(i : _int64 = 0; i < n; i++) {
+            c : _int64 = d[i];
+            if(c == 92 && i + 1 < n) {
+                if(in_quotes && d[i + 1] == '"' && closes_quotes(d, i + 1)) {
+                    in_quotes = false;
+                }
+                i++;
+                continue;
+            }
+            if(c == '"') {
+                in_quotes = !in_quotes;
+            } else if(!in_quotes && c == sep) {
+                result.add(text.substring(start, i));
+                start = i + 1;
+            }
+        }
+        result.add(text.substring(start, n));
+        return result;
+    }
+
+    /** `text` split at every `sep` that is not escaped with a backslash; the parts keep their escapes */
+    static def split_unescaped(text: string, sep: _int64) : list<string> {
+        result := new list<string>();
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        start : _int64 = 0;
+        for(i : _int64 = 0; i < n; i++) {
+            if(d[i] == 92 && i + 1 < n) {
+                i++;
+                continue;
+            }
+            if(d[i] == sep) {
+                result.add(text.substring(start, i));
+                start = i + 1;
+            }
+        }
+        result.add(text.substring(start, n));
+        return result;
+    }
+
+    /** `\,` `\:` `\;` `\\` in a parameter value become the plain character */
+    static def unescape_delimiters(text: string) : string {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        buf := new char_buffer(n);
+        for(i : _int64 = 0; i < n; i++) {
+            if(d[i] == 92 && i + 1 < n && (d[i + 1] == ',' || d[i + 1] == ':' || d[i + 1] == ';' || d[i + 1] == 92)) {
+                buf.append_char(d[i + 1]);
+                i++;
+            } else {
+                buf.append_char(d[i]);
+            }
+        }
+        return buf.build();
+    }
+
+    // ------------------------------------------------------------------ TEXT values
+
+    /**
+     * A TEXT value as the file writes it (RFC 5545, 3.3.11): `\` becomes `\\`, `;` `\;`, `,` `\,`, a line break
+     * (CRLF, CR or LF) becomes `\n`. The two letters `\N` already in the text are taken as a line break first.
+     */
+    static def escape(text: string) : string {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        buf := new char_buffer(n + 8);
+        for(i : _int64 = 0; i < n; i++) {
+            c : _int64 = d[i];
+            if(c == 92) {
+                if(i + 1 < n && d[i + 1] == 'N') {
+                    buf.append("\\n");
+                    i++;
+                } else {
+                    buf.append("\\\\");
+                }
+            } else if(c == ';') {
+                buf.append("\\;");
+            } else if(c == ',') {
+                buf.append("\\,");
+            } else if(c == '\r') {
+                buf.append("\\n");
+                if(i + 1 < n && d[i + 1] == '\n') { i++; }
+            } else if(c == '\n') {
+                buf.append("\\n");
+            } else {
+                buf.append_char(c);
+            }
+        }
+        return buf.build();
+    }
+
+    /** the TEXT escapes undone: `\\` `\,` `\;` `\:` become the character, `\n` and `\N` a line break; any other `\x` stays */
+    static def unescape(text: string) : string {
+        d : _int8[] = text.data!!;
+        n : _int64 = sizeof(d);
+        buf := new char_buffer(n);
+        for(i : _int64 = 0; i < n; i++) {
+            c : _int64 = d[i];
+            if(c == 92 && i + 1 < n) {
+                next : _int64 = d[i + 1];
+                if(next == 'n' || next == 'N') {
+                    buf.append_char('\n');
+                    i++;
+                    continue;
+                }
+                if(next == 92 || next == ',' || next == ';' || next == ':') {
+                    buf.append_char(next);
+                    i++;
+                    continue;
+                }
+            }
+            buf.append_char(c);
+        }
+        return buf.build();
+    }
+}

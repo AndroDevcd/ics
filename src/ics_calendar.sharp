@@ -1,0 +1,222 @@
+mod ics;
+
+import ( std.io, std.time )
+
+/**
+ * A VCALENDAR (RFC 5545, 3.4 and 3.6): the whole of an .ics file - its events, to-dos, journal entries, free/busy
+ * blocks and time zones, with VERSION and PRODID.
+ *
+ *     cal := ics_calendar.parse(text);                    // or ics.parse(text), ics.load(file)
+ *     foreach(e in cal.events()) { println(e.title() + " " + e.starts().to_string()); }
+ *     cal.zone("Europe/Vienna")                        // the rules behind that TZID, see below
+ *     cal.add(new event().title("Lunch").starts(date_time.of(2026, 1, 5, 12, 0)));
+ *     text := cal.write();   cal.save(new file("team.ics"));
+ *
+ * TIME ZONES. A TZID is looked up in std.time's bundled IANA database first (IANA and Windows names, also with a
+ * vendor prefix); when the database does not know the name, the VTIMEZONE of the file with that TZID is used;
+ * `zone_origin(tzid)` says which ("database", "file" or "unknown"). The answers are kept per calendar.
+ *
+ * Java's analogue is ical4j's Calendar, Python's icalendar's Calendar, Go's arran4/golang-ical's Calendar.
+ */
+class ics_calendar base ics_component {
+    private zones : hash_map<string, zone_source> = new hash_map<string, zone_source>();
+    private origins : hash_map<string, string> = new hash_map<string, string>();
+
+    /** an empty calendar with VERSION:2.0 and a PRODID */
+    ics_calendar() -> base("VCALENDAR") {
+        set_raw("VERSION", "2.0");
+        set_raw("PRODID", "-//androdevcd//ics 0.1.0//EN");
+    }
+
+    /** a calendar with no properties at all (the parser fills one from the file) */
+    static def bare() : ics_calendar {
+        made := new ics_calendar();
+        made.properties.clear();
+        return made;
+    }
+
+    // ------------------------------------------------------------------ reading and writing
+
+    /**
+     * The first VCALENDAR of a text. A text whose components are not inside a VCALENDAR (a bare VEVENT, as some
+     * programs send them) is wrapped in one. Throws ics_exception for text that is not iCalendar.
+     */
+    static def parse(text: string) : ics_calendar {
+        found : list<ics_calendar> = parse_all(text);
+        if(found.size() == 0) {
+            throw new ics_exception("ics: the text has no calendar in it");
+        }
+        return found.at(0);
+    }
+
+    /** every VCALENDAR of a text (a file may hold several, one after the other); bare components are wrapped in one */
+    static def parse_all(text: string) : list<ics_calendar> {
+        result := new list<ics_calendar>();
+        loose := bare();
+        foreach(c in ics_component.read_all(text)) {
+            if(c is ics_calendar) {
+                found : ics_calendar = c as ics_calendar;
+                found.adopt();
+                result.add(found);
+            } else {
+                loose.children.add(c);
+            }
+        }
+        if(loose.children.size() > 0) {
+            loose.set_raw("VERSION", "2.0");
+            loose.adopt();
+            result.add(loose);
+        }
+        return result;
+    }
+
+    /** the calendar of the file `source`. Throws io_exception when it cannot be read, ics_exception for bad text. */
+    static def load(source: file) : ics_calendar {
+        return parse(source.read_text());
+    }
+
+    /** the file `target` gets this calendar's text */
+    def save(target: file) {
+        target.write_text(write());
+    }
+
+    /** tells every event, to-do and journal in it that this is its calendar (done after parsing and on add) */
+    def adopt() : self {
+        foreach(c in children) {
+            if(c is scheduled) {
+                (c as scheduled).owner = self;
+            }
+        }
+        return self;
+    }
+
+    // ------------------------------------------------------------------ what is in it
+
+    /** VERSION ("2.0"), or "" */
+    def version() : string { return property("VERSION") ?: ""; }
+    /** PRODID: who wrote the file, or "" */
+    def product() : string { return property("PRODID") ?: ""; }
+    def product(text: string) : self { return set_text("PRODID", text); }
+    /** METHOD (PUBLISH, REQUEST ...), or "" */
+    def method() : string { return property("METHOD") ?: ""; }
+    def method(text: string) : self { return set_raw("METHOD", io_strings.to_upper(text)); }
+    /** the calendar's name: NAME (RFC 7986) or X-WR-CALNAME, or "" */
+    def title() : string {
+        found : string? = property("NAME");
+        if(found != null) { return found!!; }
+        return property("X-WR-CALNAME") ?: "";
+    }
+    /** sets NAME and X-WR-CALNAME. Returns this calendar. */
+    def title(text: string) : self {
+        set_text("NAME", text);
+        return set_text("X-WR-CALNAME", text);
+    }
+
+    /** the VEVENTs */
+    def events() : list<event> {
+        result := new list<event>();
+        foreach(c in children) {
+            if(c is event) { result.add(c as event); }
+        }
+        return result;
+    }
+
+    /** the VTODOs */
+    def todos() : list<todo> {
+        result := new list<todo>();
+        foreach(c in children) {
+            if(c is todo) { result.add(c as todo); }
+        }
+        return result;
+    }
+
+    /** the VJOURNALs */
+    def journals() : list<journal> {
+        result := new list<journal>();
+        foreach(c in children) {
+            if(c is journal) { result.add(c as journal); }
+        }
+        return result;
+    }
+
+    /** the VFREEBUSYs */
+    def free_busies() : list<free_busy> {
+        result := new list<free_busy>();
+        foreach(c in children) {
+            if(c is free_busy) { result.add(c as free_busy); }
+        }
+        return result;
+    }
+
+    /** the VTIMEZONEs */
+    def timezones() : list<timezone> {
+        result := new list<timezone>();
+        foreach(c in children) {
+            if(c is timezone) { result.add(c as timezone); }
+        }
+        return result;
+    }
+
+    /** the VTIMEZONE with this TZID, or null */
+    def timezone_named(tzid: string) : timezone? {
+        foreach(tz in timezones()) {
+            if(tz.tzid() == tzid) { return tz; }
+        }
+        return null;
+    }
+
+    /** adds an event, to-do, journal or other component. Returns this calendar. */
+    def add(c: ics_component) : self {
+        add_child(c);
+        if(c is scheduled) {
+            (c as scheduled).owner = self;
+        }
+        return self;
+    }
+
+    // ------------------------------------------------------------------ zones
+
+    /**
+     * The rules behind a TZID: std.time's database when it knows the name, else the VTIMEZONE of this calendar
+     * with that TZID, else null.
+     */
+    def zone(tzid: string) : zone_source? {
+        if(tzid == "") {
+            return null;
+        }
+        known : zone_source? = zones.at(tzid);
+        if(known != null) {
+            return known;
+        }
+        found : zone_source? = zone_sources.of(tzid);
+        origin : string = "database";
+        if(found == null) {
+            tz : timezone? = timezone_named(tzid);
+            if(tz != null) {
+                found = tz!!.to_zone_source();
+                origin = "file";
+            }
+        }
+        if(found == null) {
+            origins.put(tzid, "unknown");
+            return null;
+        }
+        zones.put(tzid, found!!);
+        origins.put(tzid, origin);
+        return found;
+    }
+
+    /** where the rules of a TZID come from: "database", "file" or "unknown" */
+    def zone_origin(tzid: string) : string {
+        zone(tzid);
+        return origins.at(tzid) ?: "unknown";
+    }
+
+    /** the moment a value of this calendar names (its zone looked up here); floating values and DATEs count as UTC */
+    def instant_of(at: ics_time) : instant {
+        if(at.has_zone()) {
+            return at.to_instant(zone(at.zone()!!));
+        }
+        return at.to_instant(null);
+    }
+}

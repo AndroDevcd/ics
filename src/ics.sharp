@@ -1,0 +1,285 @@
+mod ics;
+
+import ( std.io, std.time )
+
+/**
+ * iCalendar (RFC 5545) in one place: read a file or a text into a calendar, write one, and build one with blocks.
+ *
+ *     cal := ics.parse(text);                 cal := ics.load(new file("team.ics"));
+ *     foreach(e in cal.events()) { println(e.title() + " " + e.starts().to_string()); }
+ *     foreach(at in e.occurrences(date.of(2026, 1, 1), date.of(2026, 3, 31))) { ... }     // RRULE expanded, RDATE added, EXDATE taken out
+ *     raw := e.property("X-APPLE-TRAVEL-ADVISORY");                                         // anything else, as text
+ *
+ *     cal := ics.calendar {
+ *         event {
+ *             title("Standup"); starts(date_time.of(2026, 1, 5, 9, 0)); lasts(minutes(15)); location("Room 2")
+ *             repeats(weekly).on(monday, wednesday, friday).until(date.of(2026, 6, 30))
+ *             alarm(minutes_before(10))
+ *         }
+ *         todo { title("Renew domain"); due(date.of(2026, 3, 1)) }
+ *     };
+ *     text := cal.write();   cal.save(new file("team.ics"));
+ *
+ * The words inside the blocks (event, todo, journal, title, starts, lasts, repeats, alarm ...) are the plain
+ * functions of this module (see them below `ics`): each acts on the component whose block is open, the way a
+ * guikit screen is written. `weekly`, `monday`, `minutes(15)` and the like are plain values of std.time and of
+ * this module. The same calendar can be built with the classes alone: `new event().title(..).starts(..)`,
+ * `cal.add(e)`.
+ *
+ * What is read and written: every component (VCALENDAR, VEVENT, VTODO, VJOURNAL, VFREEBUSY, VALARM, VTIMEZONE
+ * with STANDARD and DAYLIGHT, and any other), every property - the known ones typed, the rest (X- properties)
+ * kept as text; folding at 75 octets; the value types DATE, DATE-TIME (floating, UTC, TZID), DURATION, PERIOD,
+ * TEXT, INTEGER, FLOAT, BOOLEAN, URI, CAL-ADDRESS, RECUR, UTC-OFFSET. Recurrence: RRULE with every part of the
+ * RFC, expanded as python-dateutil does it, RDATE and EXDATE applied. Time zones: std.time's database when it
+ * knows the TZID, else the file's VTIMEZONE (ics_calendar.zone_origin says which).
+ *
+ * This is a port of python icalendar (the format) and python-dateutil's rrule (the recurrence), the way Java has
+ * ical4j and biweekly, Go has arran4/golang-ical with teambition/rrule-go.
+ *
+ * Everything is static.
+ */
+class ics {
+    private static open : list<ics_component> = new list<ics_component>();
+    private static open_calendar : ics_calendar? = null;
+
+    /** the first VCALENDAR of `text` (components outside one are wrapped in a calendar). Throws ics_exception. */
+    static def parse(text: string) : ics_calendar {
+        return ics_calendar.parse(text);
+    }
+
+    /** every VCALENDAR of `text` */
+    static def parse_all(text: string) : list<ics_calendar> {
+        return ics_calendar.parse_all(text);
+    }
+
+    /** the calendar of a file. Throws io_exception when it cannot be read, ics_exception for bad text. */
+    static def load(source: file) : ics_calendar {
+        return ics_calendar.load(source);
+    }
+
+    /** `cal` as text (CRLF line ends, lines folded) */
+    static def write(cal: ics_calendar) : string {
+        return cal.write();
+    }
+
+    /** the file `target` gets `cal` */
+    static def save(cal: ics_calendar, target: file) {
+        cal.save(target);
+    }
+
+    /** a calendar built by the block: the components made in it (event { }, todo { } ...) go into it */
+    static def calendar(block: ()()) : ics_calendar {
+        made := new ics_calendar();
+        before : ics_calendar? = open_calendar;
+        open_calendar = made;
+        open.add(made);
+        try {
+            block();
+        } finally {
+            open.pop_last();
+            open_calendar = before;
+        }
+        return made;
+    }
+
+    /** runs `block` with `c` as the open component; a scheduled component made inside a calendar block is added to it */
+    static def build(c: ics_component, block: ()()) : ics_component {
+        if(open.size() > 0) {
+            parent : ics_component = open.last();
+            if(parent is ics_calendar) {
+                (parent as ics_calendar).add(c);
+            } else {
+                parent.add_child(c);
+            }
+        }
+        open.add(c);
+        try {
+            block();
+        } finally {
+            open.pop_last();
+        }
+        return c;
+    }
+
+    /** the component whose block is open. Throws illegal_state_exception when no block is open. */
+    static def current() : ics_component {
+        if(open.size() == 0) {
+            throw new illegal_state_exception("ics: this word belongs inside an event { }, todo { } or journal { } block");
+        }
+        return open.last();
+    }
+
+    /** the open component as an event, to-do or journal. Throws illegal_state_exception when the open one is not one. */
+    static def current_scheduled() : scheduled {
+        c : ics_component = current();
+        if(!(c is scheduled)) {
+            throw new illegal_state_exception("ics: this word belongs inside an event { }, todo { } or journal { } block, not in " + c.name);
+        }
+        return c as scheduled;
+    }
+}
+
+// ==================================================================== the words of a calendar block
+
+/** a VEVENT built by the block, added to the calendar whose block is open */
+def event(block: ()()) : event {
+    return ics.build(new event(), block) as event;
+}
+
+/** a VTODO built by the block */
+def todo(block: ()()) : todo {
+    return ics.build(new todo(), block) as todo;
+}
+
+/** a VJOURNAL built by the block */
+def journal(block: ()()) : journal {
+    return ics.build(new journal(), block) as journal;
+}
+
+/** a VTIMEZONE built by the block (observances with `standard { }` and `daylight { }`) */
+def timezone(block: ()()) : timezone {
+    return ics.build(new timezone(), block) as timezone;
+}
+
+/** a STANDARD observance inside a timezone block */
+def standard(block: ()()) : observance {
+    return ics.build(observance.standard(), block) as observance;
+}
+
+/** a DAYLIGHT observance inside a timezone block */
+def daylight(block: ()()) : observance {
+    return ics.build(observance.daylight(), block) as observance;
+}
+
+// ==================================================================== the words inside event { }, todo { }, journal { }
+
+/** SUMMARY */
+def title(text: string) : scheduled { return ics.current_scheduled().title(text); }
+/** DESCRIPTION */
+def description(text: string) : ics_component {
+    c : ics_component = ics.current();
+    if(c is alarm) { return (c as alarm).description(text); }
+    return ics.current_scheduled().description(text);
+}
+/** LOCATION */
+def location(text: string) : scheduled { return ics.current_scheduled().location(text); }
+/** UID */
+def uid(text: string) : scheduled { return ics.current_scheduled().uid(text); }
+/** STATUS */
+def status(text: string) : scheduled { return ics.current_scheduled().status(text); }
+/** URL */
+def url(text: string) : scheduled { return ics.current_scheduled().url(text); }
+/** a CATEGORIES value */
+def category(text: string) : scheduled { return ics.current_scheduled().category(text); }
+/** ORGANIZER */
+def organizer(address: string) : scheduled { return ics.current_scheduled().organizer(address); }
+/** an ATTENDEE */
+def attendee(address: string) : scheduled { return ics.current_scheduled().attendee(address); }
+/** an ATTENDEE with a name and a role */
+def attendee(address: string, name: string, role: string) : scheduled { return ics.current_scheduled().attendee(address, name, role); }
+/** PRIORITY */
+def priority(value: _int64) : scheduled { return ics.current_scheduled().priority(value); }
+
+/** DTSTART */
+def starts(at: ics_time) : ics_component {
+    c : ics_component = ics.current();
+    if(c is observance) { return (c as observance).set_time("DTSTART", at); }
+    return ics.current_scheduled().starts(at);
+}
+def starts(at: date_time) : ics_component { return starts(ics_time.of(at)); }
+def starts(day: date) : ics_component { return starts(ics_time.of(day)); }
+def starts(at: zoned_date_time) : ics_component { return starts(ics_time.of(at)); }
+def starts(at: instant) : ics_component { return starts(ics_time.of(at)); }
+
+/** DTEND of an event */
+def ends(at: ics_time) : event { return (ics.current() as event).ends(at); }
+def ends(at: date_time) : event { return ends(ics_time.of(at)); }
+def ends(day: date) : event { return ends(ics_time.of(day)); }
+def ends(at: zoned_date_time) : event { return ends(ics_time.of(at)); }
+def ends(at: instant) : event { return ends(ics_time.of(at)); }
+
+/** DURATION of an event or a to-do */
+def lasts(length: duration) : scheduled {
+    c : scheduled = ics.current_scheduled();
+    if(c is todo) { return (c as todo).lasts(length); }
+    return (c as event).lasts(length);
+}
+
+/** DUE of a to-do */
+def due(at: ics_time) : todo { return (ics.current() as todo).due(at); }
+def due(at: date_time) : todo { return due(ics_time.of(at)); }
+def due(day: date) : todo { return due(ics_time.of(day)); }
+def due(at: zoned_date_time) : todo { return due(ics_time.of(at)); }
+
+/** an RRULE that repeats `how_often`; chain its parts onto the rule: repeats(weekly).on(monday).times(10) */
+def repeats(how_often: frequency) : recurrence {
+    c : ics_component = ics.current();
+    if(c is observance) { return (c as observance).repeats(recurrence.of(how_often)); }
+    return ics.current_scheduled().repeats(how_often);
+}
+/** an RRULE */
+def repeats(rule: recurrence) : recurrence {
+    c : ics_component = ics.current();
+    if(c is observance) { return (c as observance).repeats(rule); }
+    return ics.current_scheduled().repeats(rule);
+}
+/** an RDATE */
+def also_on(at: ics_time) : scheduled { return ics.current_scheduled().also_on(at); }
+def also_on(at: date_time) : scheduled { return also_on(ics_time.of(at)); }
+def also_on(day: date) : scheduled { return also_on(ics_time.of(day)); }
+/** an EXDATE */
+def exclude(at: ics_time) : scheduled { return ics.current_scheduled().exclude(at); }
+def exclude(at: date_time) : scheduled { return exclude(ics_time.of(at)); }
+def exclude(day: date) : scheduled { return exclude(ics_time.of(day)); }
+
+/** a display alarm `before` the start: alarm(minutes_before(10)) */
+def alarm(before: duration) : alarm { return ics.current_scheduled().alarm(before); }
+
+/** any property as text (an X- property, or one these words do not cover): property("X-APPLE-TRAVEL-ADVISORY", "AUTOMATIC") */
+def property(name: string, text: string) : ics_component { return ics.current().set_text(name, text); }
+
+// ==================================================================== the words inside standard { } and daylight { }
+
+/** TZOFFSETFROM of an observance */
+def offset_from(offset: zone_offset) : observance { return (ics.current() as observance).offset_from(offset); }
+/** TZOFFSETTO of an observance */
+def offset_to(offset: zone_offset) : observance { return (ics.current() as observance).offset_to(offset); }
+/** TZNAME of an observance */
+def tzname(text: string) : observance { return (ics.current() as observance).tzname(text); }
+/** TZID of a timezone */
+def tzid(text: string) : timezone { return (ics.current() as timezone).tzid(text); }
+
+// ==================================================================== the values
+
+/** every week (and the others: FREQ) */
+weekly : frequency = frequency.weekly;
+daily : frequency = frequency.daily;
+monthly : frequency = frequency.monthly;
+yearly : frequency = frequency.yearly;
+hourly : frequency = frequency.hourly;
+minutely : frequency = frequency.minutely;
+secondly : frequency = frequency.secondly;
+
+/** the days of the week, for on(..) and week_starts(..) */
+monday : day_of_week = day_of_week.monday;
+tuesday : day_of_week = day_of_week.tuesday;
+wednesday : day_of_week = day_of_week.wednesday;
+thursday : day_of_week = day_of_week.thursday;
+friday : day_of_week = day_of_week.friday;
+saturday : day_of_week = day_of_week.saturday;
+sunday : day_of_week = day_of_week.sunday;
+
+/** `n` minutes, for lasts(..) */
+def minutes(n: _int64) : duration { return duration.of_minutes(n); }
+/** `n` hours */
+def hours(n: _int64) : duration { return duration.of_hours(n); }
+/** `n` days of 24 hours */
+def days(n: _int64) : duration { return duration.of_days(n); }
+/** `n` weeks */
+def weeks(n: _int64) : duration { return duration.of_days(7 * n); }
+/** `n` minutes before the start, for alarm(..) */
+def minutes_before(n: _int64) : duration { return duration.of_minutes(n); }
+/** `n` hours before the start */
+def hours_before(n: _int64) : duration { return duration.of_hours(n); }
+/** `n` days before the start */
+def days_before(n: _int64) : duration { return duration.of_days(n); }

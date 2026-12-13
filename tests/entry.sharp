@@ -1,0 +1,4 @@
+mod ics_tests;
+
+/** the tests of the package: ics.lines, ics.values, ics.components, ics.calendars, ics.recurrence, ics.building */
+tests "ics" { }
