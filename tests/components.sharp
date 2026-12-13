@@ -1,0 +1,520 @@
+mod ics_tests_components;
+
+import ( std.testing, std.io, std.time, ics )
+
+/**
+ * ics components and calendars (ics_component, calendar, event, todo, alarm, timezone, the builder words):
+ * icalendar's test_unit_cal.py rows, its test calendars (tests/data/calendars, read, questioned and written back),
+ * time zones from the database and from VTIMEZONE, and the calendar block API.
+ */
+
+/** icalendar's test calendars, carried into the test program (the notice is tests/data/LICENSE-icalendar.txt) */
+@embed_dir("data/calendars")
+class calendar_files { }
+
+/** the text of calendars/<name>.ics */
+def ics_text(name: string) : string {
+    return fs_utils.read_text(calendar_files.files(), name + ".ics");
+}
+
+/** calendars/<name>.ics parsed */
+def loaded(name: string) : ics_calendar {
+    return ics.parse(ics_text(name));
+}
+
+/** the dates of a list as "YYYYMMDDTHHMMSS,..." */
+def joined(found: list<ics_time>) : string {
+    parts := new list<string>();
+    foreach(a in found) {
+        parts.add(a.as_date_time().to_ical());
+    }
+    return io_strings.join(parts, ",");
+}
+
+/** the names of the components, comma separated */
+def names(found: list<ics_component>) : string {
+    parts := new list<string>();
+    foreach(c in found) { parts.add(c.name); }
+    return io_strings.join(parts, ",");
+}
+
+/** "" when the file survives parse -> write -> parse unchanged, else the file's name */
+def round_trip(name: string) : string {
+    try {
+        first : list<ics_calendar> = ics.parse_all(ics_text(name));
+        again : list<ics_calendar> = new list<ics_calendar>();
+        foreach(c in first) {
+            again.add(ics.parse(c.write()));
+        }
+        if(first.size() != again.size()) {
+            return name + ": " + first.size() + " calendars became " + again.size();
+        }
+        for(i : _int64 = 0; i < first.size(); i++) {
+            if(!first.at(i).same_as(again.at(i))) {
+                return name + ": the calendar changed on the way through the text";
+            }
+            if(first.at(i).write() != again.at(i).write()) {
+                return name + ": the text written twice differs";
+            }
+        }
+    } catch(e: exception) {
+        return name + ": " + e.get_message();
+    }
+    return "";
+}
+
+tests "ics.components" {
+    tests "structure" {
+        test "a component is read into its name, properties and children" {
+            c := ics_component.read_one("BEGIN:VEVENT\r\nSUMMARY:Lunch\\, late\r\nUID:1\r\nBEGIN:VALARM\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT\r\n");
+            expect(c.name).should_be("VEVENT");
+            expect(c is event);
+            expect(c.property("SUMMARY")!!).should_be("Lunch, late");
+            expect(c.raw("summary")!!).should_be("Lunch\\, late");
+            expect(c.find("UID")!!.value()).should_be("1");
+            expect(c.children.size()).should_be(1);
+            expect(c.children.at(0) is alarm);
+            expect(c.property("LOCATION") == null);
+        }
+        test "a component writes itself as RFC 5545 text (test_render_component, test_nested_component_event_ics)" {
+            c := new ics_component("VCALENDAR");
+            c.add(property.of_raw("ATTENDEE", "Max M"));
+            expect(c.write()).should_be("BEGIN:VCALENDAR\r\nATTENDEE:Max M\r\nEND:VCALENDAR\r\n");
+            e := new event();
+            e.add(property.of_raw("DTEND", "20000102T000000"));
+            e.add(property.of_raw("DTSTART", "20000101T000000"));
+            e.title("A brief history of time");
+            expect(e.write()).should_be("BEGIN:VEVENT\r\nDTEND:20000102T000000\r\nDTSTART:20000101T000000\r\nSUMMARY:A brief history of time\r\nEND:VEVENT\r\n");
+        }
+        test "a text over several lines is escaped (test_indent)" {
+            c := new ics_component("VCALENDAR");
+            c.set_text("description", "Paragraph one\n\nParagraph two");
+            expect(c.write()).should_be("BEGIN:VCALENDAR\r\nDESCRIPTION:Paragraph one\\n\\nParagraph two\r\nEND:VCALENDAR\r\n");
+        }
+        test "RESOURCES with commas and a colon (test_INLINE_properties)" {
+            c := new ics_component("VCALENDAR");
+            c.set_text("RESOURCES", "Chair, Table, \"Room: 42\"");
+            expect(c.write()).should_be("BEGIN:VCALENDAR\r\nRESOURCES:Chair\\, Table\\, \"Room: 42\"\r\nEND:VCALENDAR\r\n");
+            expect(c.property("RESOURCES")!!).should_be("Chair, Table, \"Room: 42\"");
+        }
+        test "walking nested components (test_walk_filled_calendar_component, test_filter_walk)" {
+            cal := new ics_calendar();
+            cal.properties.clear();
+            e := new event();
+            e.add(property.of_raw("DTSTART", "20000101T000000"));
+            cal.add(e);
+            expect(names(cal.walk())).should_be("VCALENDAR,VEVENT");
+            expect(names(cal.walk("VEVENT"))).should_be("VEVENT");
+            expect(cal.walk("VEVENT").at(0).raw("dtstart")!!).should_be("20000101T000000");
+            expect(cal.events().size()).should_be(1);
+        }
+        test "deeply nested components do not exhaust the stack (test_walk_handles_deeply_nested_components)" {
+            depth : _int64 = 1500;
+            text := "BEGIN:VCALENDAR\r\n" + io_strings.repeat("BEGIN:X-DEEP\r\n", depth) + io_strings.repeat("END:X-DEEP\r\n", depth) + "END:VCALENDAR\r\n";
+            cal := ics.parse(text);
+            walked := cal.walk();
+            expect(walked.size()).should_be(depth + 1);
+            expect(walked.at(0).name).should_be("VCALENDAR");
+            expect(walked.at(depth).name).should_be("X-DEEP");
+        }
+        test "the order of the properties is kept, or sorted when asked (test_cal_Component_to_ical_property_order)" {
+            text := "BEGIN:VEVENT\r\nDTSTART:19970714T170000Z\r\nDTEND:19970715T035959Z\r\nSUMMARY:Bastille Day Party\r\nEND:VEVENT\r\n";
+            c := ics_component.read_one(text);
+            expect(c.write()).should_be(text);
+            expect(c.write(true)).should_be("BEGIN:VEVENT\r\nDTEND:19970715T035959Z\r\nDTSTART:19970714T170000Z\r\nSUMMARY:Bastille Day Party\r\nEND:VEVENT\r\n");
+        }
+        test "the parameters are sorted when written (test_cal_Component_to_ical_parameter_order)" {
+            c := ics_component.read_one("BEGIN:VEVENT\r\nX-FOOBAR;C=one;A=two;B=three:helloworld.\r\nEND:VEVENT\r\n");
+            expect(c.write()).should_be("BEGIN:VEVENT\r\nX-FOOBAR;A=two;B=three;C=one:helloworld.\r\nEND:VEVENT\r\n");
+            expect(c.find("X-FOOBAR")!!.to_line(false)).should_be("X-FOOBAR;C=one;A=two;B=three:helloworld.");
+        }
+        test "a minimal calendar with one event (test_minimal_calendar_component_with_one_event)" {
+            cal := new ics_calendar();
+            cal.product("-//My calendar product//mxm.dk//");
+            e := new event();
+            e.title("Python meeting about calendaring");
+            e.uid("42");
+            e.starts(date_time.of(2005, 4, 4, 8, 0, 0));
+            cal.add(e);
+            expect(cal.events().at(0).write()).should_be("BEGIN:VEVENT\r\nSUMMARY:Python meeting about calendaring\r\nUID:42\r\nDTSTART:20050404T080000\r\nEND:VEVENT\r\n");
+            expect(cal.write().starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//My calendar product//mxm.dk//\r\nBEGIN:VEVENT"));
+        }
+        test "a property with parameters, several values, and replacing (test_cal_Component_add_property_parameter)" {
+            c := new ics_component("VTEST");
+            c.add(new property("X-TEST-PROP", new parameters().put("prop1", "val1").put("prop2", "val2"), "tryout."));
+            expect(c.write()).should_be("BEGIN:VTEST\r\nX-TEST-PROP;PROP1=val1;PROP2=val2:tryout.\r\nEND:VTEST\r\n");
+            c.add(property.of_raw("ATTACH", "me"));
+            c.add(property.of_raw("ATTACH", "you"));
+            expect(c.all("attach").size()).should_be(2);
+            c.put(property.of_raw("ATTACH", "us"));
+            expect(c.all("ATTACH").size()).should_be(1);
+            expect(c.raw("ATTACH")!!).should_be("us");
+            c.remove("attach");
+            expect(!c.has("ATTACH"));
+        }
+        test "zones in DTSTART, DTEND, RECURRENCE-ID, DUE (test_cal_Component_from_ical)" {
+            foreach(pair in new string[] { "VEVENT DTSTART", "VEVENT DTEND", "VEVENT RECURRENCE-ID", "VTODO DUE" }) {
+                parts := io_strings.split(pair, ' ');
+                c := ics_component.read_one("BEGIN:" + parts.at(0) + "\n" + parts.at(1) + ";TZID=America/Denver:20120404T073000\nEND:" + parts.at(0));
+                expect(c.find(parts.at(1))!!.time().zone()!!).should_be("America/Denver");
+                plain := ics_component.read_one("BEGIN:" + parts.at(0) + "\n" + parts.at(1) + ":20120404T073000\nEND:" + parts.at(0));
+                expect(plain.find(parts.at(1))!!.time().is_floating());
+            }
+        }
+        test "stamps in UTC and DTSTART in its zone (test_cal_Component_add)" {
+            e := new event();
+            e.starts(zoned_date_time.of(date_time.of(2010, 10, 10, 10, 0), zone_id.of("Europe/Vienna")));
+            e.created(date_time.of(2010, 10, 10, 12, 0).to_instant(zone_offset.utc));
+            e.stamp(zoned_date_time.of(date_time.of(2010, 10, 10, 14, 0), zone_id.of("Europe/Vienna")).to_instant());
+            e.modified(instant.parse("2010-10-10T16:00:00Z"));
+            text := e.write();
+            expect(io_strings.contains(text, "DTSTART;TZID=Europe/Vienna:20101010T100000\r\n"));
+            expect(io_strings.contains(text, "CREATED:20101010T120000Z\r\n"));
+            expect(io_strings.contains(text, "DTSTAMP:20101010T120000Z\r\n"));
+            expect(io_strings.contains(text, "LAST-MODIFIED:20101010T160000Z\r\n"));
+        }
+        test "texts that are not iCalendar are refused with their line" {
+            expect_throws<ics_exception>() { ics.parse("END:VEVENT\r\n"); };
+            expect_throws<ics_exception>() { ics.parse("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\n"); };
+            expect_throws<ics_exception>() { ics.parse("SUMMARY:outside\r\n"); };
+            expect_throws<ics_exception>() { ics.parse("BEGIN:VCALENDAR\r\nEND:VEVENT\r\n"); };
+            expect_throws<ics_exception>() { ics.parse(""); };
+            try {
+                ics.parse("BEGIN:VCALENDAR\r\nX-BAD;;VALUE=TEXT:x\r\nEND:VCALENDAR\r\n");
+                expect(false, "the empty parameter should have been refused");
+            } catch(e: ics_exception) {
+                expect(e.line).should_be(2);
+            }
+            // inside an event the bad line is recorded and skipped, as icalendar does (broken_ical.ics)
+            tolerant := loaded("broken_ical");
+            expect(tolerant.events().at(0).errors.size()).should_be(1);
+            expect(tolerant.events().at(0).title()).should_be("An Event with too many semicolons");
+            expect(!tolerant.events().at(0).has_start());
+            expect(loaded("timezone_rdate").events().at(0).errors.at(0).starts_with("line 53"));
+            // an X-COMMENT after the end is forgiven, as icalendar forgives it
+            expect(ics.parse("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\nX-COMMENT:bye\r\n").name).should_be("VCALENDAR");
+        }
+    }
+
+    tests "calendars" {
+        test "every carried calendar survives the round trip through text" {
+            failures := new list<string>();
+            foreach(path in fs_utils.all_files(calendar_files.files(), "")) {
+                if(!path.ends_with(".ics")) { continue; }
+                name : string = path.substring(0, path.size() - 4);
+                if(name == "pr_480_summary_with_colon" || name == "small_bad_calendar" || name == "big_bad_calendar" || name == "issue_104_broken_calendar") {
+                    continue;        // these are broken on purpose, see "broken calendars are refused"
+                }
+                outcome : string = round_trip(name);
+                if(outcome != "") { failures.add(outcome); }
+            }
+            expect(io_strings.join(failures, "\n")).should_be("");
+        }
+        test "broken calendars are refused" {
+            foreach(name in new string[] { "pr_480_summary_with_colon", "small_bad_calendar", "big_bad_calendar", "issue_104_broken_calendar" }) {
+                refused : bool = false;
+                try {
+                    loaded(name);
+                } catch(e: ics_exception) {
+                    refused = true;
+                }
+                expect(refused, name + " should have been refused");
+            }
+        }
+        test "example.ics: three all-day events" {
+            cal := loaded("example");
+            expect(cal.events().size()).should_be(3);
+            expect(cal.title()).should_be("Holidays");
+            expect(cal.method()).should_be("PUBLISH");
+            first := cal.events().at(0);
+            expect(first.title()).should_be("New Year's Day");
+            expect(first.starts().is_date());
+            expect(first.starts().to_string()!!).should_be("2022-01-01");
+            expect(first.description()).should_be("Happy New Year!");
+            expect(first.status()).should_be("CONFIRMED");
+            expect(first.transparency()).should_be("TRANSPARENT");
+            expect(first.stamp()!!.to_string()!!).should_be("2022-11-08T08:01:05Z");
+            expect(cal.events().at(1).location()).should_be("Russia");
+            expect(first.property("X-NOT-THERE") == null);
+        }
+        test "timezoned.ics: a zone the database knows (test_create_from_ical)" {
+            cal := loaded("timezoned");
+            expect(cal.product()).should_be("-//Plone.org//NONSGML plone.app.event//EN");
+            expect(cal.timezones().size()).should_be(1);
+            tz := cal.timezones().at(0);
+            expect(tz.tzid()).should_be("Europe/Vienna");
+            expect(tz.observances().size()).should_be(2);
+            standard := tz.child("STANDARD")!! as observance;
+            expect(standard.offset_from().total_seconds()).should_be(7200);
+            e := cal.events().at(0);
+            expect(e.starts().to_string()!!).should_be("2012-02-13T10:00:00[Europe/Vienna]");
+            expect(cal.instant_of(e.starts()).to_string()!!).should_be("2012-02-13T09:00:00Z");
+            expect(e.stamp()!!.to_string()!!).should_be("2010-10-10T09:10:10Z");
+            expect(cal.zone_origin("Europe/Vienna")).should_be("database");
+            expect(e.ends()!!.to_string()!!).should_be("2012-02-17T18:00:00[Europe/Vienna]");
+            expect(e.location()).should_be("aka bild, wien");
+        }
+        test "america_new_york.ics: a custom zone built from the VTIMEZONE (test_create_america_new_york)" {
+            cal := loaded("america_new_york");
+            expect(cal.zone_origin("custom_America/New_York")).should_be("file");
+            e := cal.events().at(0);
+            expect(e.starts().zone()!!).should_be("custom_America/New_York");
+            expect(cal.instant_of(e.starts()).to_string()!!).should_be("2014-08-29T12:00:00Z");
+            zone := cal.zone("custom_America/New_York")!!;
+            expect(zone.offset_at(instant.parse("2014-01-15T12:00:00Z")).to_string()!!).should_be("-05:00");
+            expect(zone.offset_at(instant.parse("2014-07-01T12:00:00Z")).to_string()!!).should_be("-04:00");
+            expect(zone.offset_at(instant.parse("1974-02-01T12:00:00Z")).to_string()!!).should_be("-04:00");      // the 1974 RDATE
+            expect(zone.offset_at(instant.parse("1975-01-15T12:00:00Z")).to_string()!!).should_be("-05:00");
+            expect(zone.offset_at(instant.parse("1975-03-15T12:00:00Z")).to_string()!!).should_be("-04:00");      // RDATE 1975-02-23
+            expect(zone.offset_at(instant.parse("2030-03-15T12:00:00Z")).to_string()!!).should_be("-04:00");      // the open rule continues
+            expect(zone.offset_at(instant.parse("1960-01-01T00:00:00Z")).to_string()!!).should_be("-05:00");      // before the first change
+            // the gap: 02:30 on 2014-03-09 does not exist and moves to 03:30 EDT
+            expect(zone.to_instant(date_time.of(2014, 3, 9, 2, 30)).to_string()!!).should_be("2014-03-09T07:30:00Z");
+            // the overlap: 01:30 on 2014-11-02 happens twice, the earlier (EDT) is taken
+            expect(zone.to_instant(date_time.of(2014, 11, 2, 1, 30)).to_string()!!).should_be("2014-11-02T05:30:00Z");
+        }
+        test "pacific_fiji.ics: a zone with RDATEs in every observance (test_transition_times_fiji)" {
+            cal := loaded("pacific_fiji");
+            zone := cal.zone("custom_Pacific/Fiji")!! as custom_zone;
+            expect(cal.zone_origin("custom_Pacific/Fiji")).should_be("file");
+            expect(zone.offset_at(instant.parse("1998-10-31T13:00:00Z")).to_string()!!).should_be("+12:00");
+            expect(zone.offset_at(instant.parse("1998-10-31T15:00:00Z")).to_string()!!).should_be("+13:00");
+            expect(zone.offset_at(instant.parse("1999-02-27T13:00:00Z")).to_string()!!).should_be("+13:00");
+            expect(zone.offset_at(instant.parse("1999-02-27T15:00:00Z")).to_string()!!).should_be("+12:00");
+            expect(zone.offset_at(instant.parse("2014-01-18T12:00:00Z")).to_string()!!).should_be("+13:00");
+            expect(zone.offset_at(instant.parse("2014-01-18T14:00:00Z")).to_string()!!).should_be("+12:00");
+            expect(zone.offset_at(instant.parse("2037-10-24T15:00:00Z")).to_string()!!).should_be("+13:00");
+            expect(zone.transitions().size()).should_be_above(60);
+        }
+        test "issue_836: a Windows zone name is answered by the database" {
+            cal := loaded("issue_836_do_not_quote_tzid");
+            expect(cal.zone_origin("Eastern Standard Time")).should_be("database");
+            e := cal.events().at(0);
+            expect(e.starts().to_string()!!).should_be("2024-10-28T17:00:00[Eastern Standard Time]");
+            expect(cal.instant_of(e.starts()).to_string()!!).should_be("2024-10-28T21:00:00Z");
+            expect(io_strings.contains(cal.write(), "DTSTART;TZID=Eastern Standard Time:20241028T170000"));
+        }
+        test "issue_165: a quoted TZID with blanks, BYDAY with blanks, UNTIL in UTC through the file's zone" {
+            cal := loaded("issue_165_missing_event");
+            e := cal.events().at(0);
+            tzid := "GMT +0100 (Standard) / GMT +0200 (Daylight)";
+            expect(e.starts().zone()!!).should_be(tzid);
+            expect(cal.zone_origin(tzid)).should_be("file");
+            expect(cal.instant_of(e.starts()).to_string()!!).should_be("2015-07-03T08:00:00Z");
+            found := e.occurrences(50);
+            expect(found.size()).should_be(14);
+            expect(found.at(13).to_ical()).should_be("20150722T100000");
+            // blanks and parentheses need no quotes in a parameter value (icalendar writes it bare too)
+            expect(io_strings.contains(cal.write(), "DTSTART;TZID=GMT +0100 (Standard) / GMT +0200 (Daylight):20150703T100000"));
+        }
+        test "period_with_timezone.ics: RRULE with COUNT, an RDATE period and an EXDATE" {
+            cal := loaded("period_with_timezone");
+            e := cal.events().at(0);
+            expect(cal.zone_origin("America/Vancouver")).should_be("database");
+            expect(e.rules().at(0).to_string()!!).should_be("FREQ=MONTHLY;COUNT=9;INTERVAL=1;BYDAY=+3WE;BYMONTH=1,2,3,4,5,9,10,11,12;WKST=MO");
+            expect(e.extra_dates().at(0).to_string()!!).should_be("2023-12-13T12:00:00[America/Vancouver]");
+            expect(joined(e.occurrences(20))).should_be("20230920T120000,20231018T120000,20231115T120000,20231213T120000,20240117T120000,20240221T120000,20240320T120000,20240417T120000,20240515T120000");
+            expect(joined(e.occurrences(date.of(2024, 1, 1), date.of(2024, 3, 31)))).should_be("20240117T120000,20240221T120000,20240320T120000");
+            expect(e.lasts() == duration.of_hours(2));
+        }
+        test "rfc_5545_RDATE_example.ics: RDATE in all its forms" {
+            cal := loaded("rfc_5545_RDATE_example");
+            events := cal.events();
+            expect(events.at(0).extra_dates().at(0).is_floating());
+            expect(events.at(1).extra_dates().at(0).is_utc());
+            expect(events.at(2).extra_dates().at(0).zone()!!).should_be("America/New_York");
+            periods := events.at(3).find("RDATE")!!.periods();
+            expect(periods.size()).should_be(2);
+            expect(periods.at(1).to_ical()).should_be("19960404T010000Z/PT3H");
+            expect(events.at(4).extra_dates().size()).should_be(11);
+            expect(events.at(4).extra_dates().at(0).is_date());
+            expect(events.at(5).extra_dates().size()).should_be(15);
+            expect(joined(events.at(4).occurrences(date.of(1997, 1, 1), date.of(1997, 12, 31)))).should_be("19970101T000000,19970120T000000,19970217T000000,19970421T000000,19970526T000000,19970704T000000,19970901T000000,19971014T000000,19971128T000000,19971129T000000,19971225T000000");
+        }
+        test "issue_127: categories with escaped commas; issue_1795: a property given twice" {
+            cal := loaded("issue_127_categories_with_commas");
+            cats := cal.events().at(0).categories();
+            expect(cats.size()).should_be(3);
+            expect(cats.at(0)).should_be("Meeting, John");
+            expect(cats.at(1)).should_be("Work, Sarah");
+            dup := loaded("issue_1795_duplicate_single_properties");
+            expect(dup.events().at(0).all("DTSTAMP").size()).should_be(2);
+            expect(dup.events().at(0).stamp()!!.to_string()!!).should_be("2021-02-05T10:17:51Z");
+            expect(dup.events().at(0).recurrence_id()!!.to_string()!!).should_be("2022-05-17T06:00:00Z");
+        }
+        test "multiple_calendar_components.ics: two calendars, names folded over empty lines" {
+            all := ics.parse_all(ics_text("multiple_calendar_components"));
+            expect(all.size()).should_be(2);
+            expect(all.at(0).events().at(0).title()).should_be("Christmas Day");
+            expect(all.at(0).events().at(0).starts().to_string()!!).should_be("2003-12-25");
+            expect(all.at(0).events().at(0).ends()!!.to_string()!!).should_be("2003-12-26");
+            expect(all.at(1).events().size()).should_be(2);
+            expect(all.at(1).events().at(0).property("X-MOZILLA-ALARM-DEFAULT-LENGTH")!!).should_be("15");
+        }
+        test "issue_1050_all_components.ics: every kind of component" {
+            cal := loaded("issue_1050_all_components");
+            expect(cal.events().size()).should_be(1);
+            expect(cal.todos().size()).should_be(1);
+            expect(cal.journals().size()).should_be(1);
+            expect(cal.timezones().size()).should_be(1);
+            expect(cal.child("VAVAILABILITY")!!.property("SUMMARY")!!).should_be("Test Availability 1");
+            e := cal.events().at(0);
+            expect(e.alarms().size()).should_be(1);
+            a := e.alarms().at(0);
+            expect(a.trigger_before() == duration.of_minutes(15));
+            expect(a.action()).should_be("DISPLAY");
+            expect(a.fires_at(e.starts()).to_string()!!).should_be("2025-01-15T09:45:00[America/New_York]");
+            expect(cal.todos().at(0).status()).should_be("NEEDS-ACTION");
+            expect(cal.todos().at(0).due() == null);
+            expect(cal.zone_origin("America/New_York")).should_be("database");
+        }
+        test "x_location.ics: a quoted parameter with escaped line breaks, LOCATION with line breaks, a weekly rule" {
+            cal := loaded("x_location");
+            e := cal.events().at(0);
+            expect(e.location()).should_be("Roadstar 16\n12764 Happyville\nDenmark");
+            loc := e.find("X-APPLE-STRUCTURED-LOCATION")!!;
+            expect(loc.params.value("X-ADDRESS")!!).should_be("Röadstar 16\\n12764 Happyville\\nDenmark");
+            expect(loc.value()).should_be("geo:52.382762,7.528319");
+            expect(joined(e.occurrences(5))).should_be("20161028T140000,20161031T140000,20161101T140000,20161102T140000,20161103T140000");
+            expect(e.lasts() == duration.of_minutes(30));
+        }
+        test "time.ics, rfc_6868.ics, bom_calendar.ics, issue_1549 (binary), rfc_7256 (parameter lists)" {
+            expect(loaded("time").find("X-SOMETIME")!!.time_of_day() == time_of_day.of(17, 20, 10));
+            expect(loaded("rfc_6868").events().at(0).attendee_properties().at(0).params.value("CN")!!).should_be("George Herman \"Babe\" Ruth");
+            expect(loaded("bom_calendar").events().size()).should_be(0);
+            attach := loaded("issue_1549_binary_attachment").events().at(0).find("ATTACH")!!;
+            expect(attach.params.value("ENCODING")!!).should_be("BASE64");
+            expect(attach.value_type()).should_be("BINARY");
+            lists := loaded("rfc_7256_multi_value_parameters").events().at(0).attendee_properties();
+            expect(lists.at(0).params.values_of("DELEGATED-TO").size()).should_be(2);
+            expect(lists.at(2).params.values_of("MEMBER").at(1)).should_be("mailto:projectB@example.com");
+        }
+        test "issue_27: FREEBUSY periods; issue_1633: RDATE periods written with dates" {
+            fb := loaded("issue_27_multiple_periods_in_freebusy_one_freebusy").free_busies().at(0);
+            expect(fb.periods().size()).should_be_above(1);
+            expect(fb.kind_of(0)).should_be("BUSY");
+            rd := loaded("issue_1633_rdate_with_dates").events().at(0).find("RDATE")!!.periods().at(0);
+            expect(rd.to_ical()).should_be("19970101T000000/19970102T000000");
+        }
+        test "an all-day event lasts a day and ends the next day" {
+            e := new event();
+            e.starts(date.of(2026, 3, 1));
+            expect(e.ends()!!.to_string()!!).should_be("2026-03-02");
+            expect(e.lasts() == duration.of_days(1));
+            e.ends(date.of(2026, 3, 3));
+            expect(e.lasts() == duration.of_days(2));
+        }
+    }
+
+    tests "building" {
+        test "the calendar block of the README" {
+            cal := ics.calendar {
+                event {
+                    title("Standup"); starts(date_time.of(2026, 1, 5, 9, 0)); lasts(minutes(15)); location("Room 2");
+                    repeats(weekly).on(monday, wednesday, friday).until(date.of(2026, 6, 30));
+                    alarm(minutes_before(10));
+                };
+                todo { title("Renew domain"); due(date.of(2026, 3, 1)); };
+            };
+            expect(cal.events().size()).should_be(1);
+            expect(cal.todos().size()).should_be(1);
+            e := cal.events().at(0);
+            expect(e.title()).should_be("Standup");
+            expect(e.starts().to_string()!!).should_be("2026-01-05T09:00:00");
+            expect(e.lasts() == duration.of_minutes(15));
+            expect(e.ends()!!.to_string()!!).should_be("2026-01-05T09:15:00");
+            expect(e.rules().at(0).to_string()!!).should_be("FREQ=WEEKLY;UNTIL=20260630;BYDAY=MO,WE,FR");
+            expect(joined(e.occurrences(date.of(2026, 1, 1), date.of(2026, 1, 31)))).should_be("20260105T090000,20260107T090000,20260109T090000,20260112T090000,20260114T090000,20260116T090000,20260119T090000,20260121T090000,20260123T090000,20260126T090000,20260128T090000,20260130T090000");
+            expect(e.occurrences(1000).size()).should_be(76);
+            expect(e.alarms().at(0).trigger_before() == duration.of_minutes(10));
+            expect(cal.todos().at(0).due()!!.to_string()!!).should_be("2026-03-01");
+            text := cal.write();
+            expect(io_strings.contains(text, "BEGIN:VEVENT\r\nSUMMARY:Standup\r\nDTSTART:20260105T090000\r\nDURATION:PT15M\r\nLOCATION:Room 2\r\nRRULE:FREQ=WEEKLY;UNTIL=20260630;BYDAY=MO,WE,FR\r\nBEGIN:VALARM\r\nTRIGGER:-PT10M\r\nACTION:DISPLAY\r\nDESCRIPTION:Standup\r\nEND:VALARM\r\nEND:VEVENT\r\n"));
+            expect(io_strings.contains(text, "BEGIN:VTODO\r\nSUMMARY:Renew domain\r\nDUE;VALUE=DATE:20260301\r\nEND:VTODO\r\n"));
+            again := ics.parse(text);
+            expect(again.same_as(cal));
+            expect(again.events().at(0).occurrences(1000).size()).should_be(76);
+        }
+        test "an event built with the class alone, in a zone, and the words outside a block are refused" {
+            e := new event().title("Lunch").starts(zoned_date_time.of(date_time.of(2026, 1, 5, 12, 0), zone_id.of("Europe/Vienna"))).lasts(duration.of_hours(1));
+            e.repeats(frequency.daily).times(3);
+            e.exclude(ics_time.of_zone(date_time.of(2026, 1, 6, 12, 0), "Europe/Vienna"));
+            e.also_on(ics_time.of_zone(date_time.of(2026, 1, 10, 12, 0), "Europe/Vienna"));
+            expect(joined(e.occurrences(10))).should_be("20260105T120000,20260107T120000,20260110T120000");
+            expect(e.occurrences(10).at(0).zone()!!).should_be("Europe/Vienna");
+            cal := new ics_calendar();
+            cal.add(e);
+            expect(cal.instant_of(e.starts()).to_string()!!).should_be("2026-01-05T11:00:00Z");
+            expect_throws<illegal_state_exception>() { title("outside"); };
+        }
+        test "a time zone block, and the other words" {
+            cal := ics.calendar {
+                timezone {
+                    tzid("Custom/Vienna");
+                    standard { offset_from(zone_offset.of_hours(2)); offset_to(zone_offset.of_hours(1)); tzname("CET"); starts(date_time.of(1970, 10, 25, 3, 0)); repeats(yearly).by_month(10).on(sunday, 0 - 1); };
+                    daylight { offset_from(zone_offset.of_hours(1)); offset_to(zone_offset.of_hours(2)); tzname("CEST"); starts(date_time.of(1970, 3, 29, 2, 0)); repeats(yearly).by_month(3).on(sunday, 0 - 1); };
+                };
+                event {
+                    title("Sprint"); uid("123456"); starts(ics_time.of_zone(date_time.of(2012, 2, 13, 10, 0), "Custom/Vienna")); ends(ics_time.of_zone(date_time.of(2012, 2, 17, 18, 0), "Custom/Vienna"));
+                    description("sprinting at the artsprint"); category("first subject"); category("second subject");
+                    attendee("mailto:sepp@example.org"); attendee("mailto:franz@example.org", "Franz", "chair"); organizer("mailto:max@example.org");
+                    url("https://plone.org"); status("confirmed"); priority(5); property("X-WR-RELCALID", "12345");
+                    also_on(date_time.of(2012, 3, 1, 10, 0)); exclude(date_time.of(2012, 2, 14, 10, 0));
+                };
+                journal { title("Notes"); starts(date.of(2012, 2, 13)); description("What happened."); };
+            };
+            text := cal.write();
+            expect(io_strings.contains(text, "BEGIN:VTIMEZONE\r\nTZID:Custom/Vienna\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nTZNAME:CET\r\nDTSTART:19701025T030000\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\n"));
+            expect(io_strings.contains(text, "DTSTART;TZID=Custom/Vienna:20120213T100000\r\n"));
+            expect(io_strings.contains(text, "ATTENDEE;CN=Franz;ROLE=CHAIR:mailto:franz@example.org\r\n"));
+            expect(io_strings.contains(text, "CATEGORIES:first subject\r\nCATEGORIES:second subject\r\n"));
+            expect(io_strings.contains(text, "X-WR-RELCALID:12345\r\n"));
+            expect(cal.zone_origin("Custom/Vienna")).should_be("file");
+            expect(cal.instant_of(cal.events().at(0).starts()).to_string()!!).should_be("2012-02-13T09:00:00Z");
+            expect(cal.zone("Custom/Vienna")!!.offset_at(instant.parse("2012-07-01T00:00:00Z")).to_string()!!).should_be("+02:00");
+            e := cal.events().at(0);
+            expect(e.categories().size()).should_be(2);
+            expect(e.attendees().size()).should_be(2);
+            expect(e.organizer()).should_be("mailto:max@example.org");
+            expect(e.priority()).should_be(5);
+            expect(e.status()).should_be("CONFIRMED");
+            expect(e.excluded_dates().size()).should_be(1);
+            expect(cal.journals().at(0).starts().is_date());
+        }
+        test "an alarm of every kind, and when it fires" {
+            e := new event().starts(date_time.of(2026, 1, 5, 9, 0));
+            e.ends(date_time.of(2026, 1, 5, 10, 0));
+            a := e.alarm(duration.of_minutes(10));
+            expect(a.fires_at(e.starts()).to_string()!!).should_be("2026-01-05T08:50:00");
+            b := new alarm().sound().trigger_from_end(duration.of_minutes(5));
+            expect(b.relates_to_end());
+            expect(b.fires_at(e.starts(), e.ends()!!).to_string()!!).should_be("2026-01-05T10:05:00");
+            c := new alarm().email("Subject", "Body", "mailto:a@b.c").trigger(instant.parse("2026-01-04T20:00:00Z")).repeats(2, duration.of_minutes(5));
+            expect(c.trigger() == null);
+            expect(c.trigger_at()!!.to_string()!!).should_be("2026-01-04T20:00:00Z");
+            expect(c.repeat()).should_be(2);
+            expect(c.repeat_every()!! == duration.of_minutes(5));
+            expect(c.write()).should_be("BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:Subject\r\nDESCRIPTION:Body\r\nATTENDEE:mailto:a@b.c\r\nTRIGGER;VALUE=DATE-TIME:20260104T200000Z\r\nREPEAT:2\r\nDURATION:PT5M\r\nEND:VALARM\r\n");
+        }
+        test "a to-do's due, duration and completion" {
+            t := new todo().title("Report").starts(date_time.of(2026, 1, 5, 9, 0));
+            t.lasts(duration.of_hours(2));
+            expect(t.due()!!.to_string()!!).should_be("2026-01-05T11:00:00");
+            t.due(date_time.of(2026, 1, 6, 9, 0));
+            expect(!t.has("DURATION"));
+            expect(t.lasts() == duration.of_hours(24));
+            t.completed(instant.parse("2026-01-05T15:00:00Z"));
+            expect(t.status()).should_be("COMPLETED");
+            expect(t.percent_complete()).should_be(100);
+            expect(t.completed()!!.to_string()!!).should_be("2026-01-05T15:00:00Z");
+        }
+        test "a calendar saved and loaded again" {
+            files := test_files();
+            cal := ics.calendar { event { title("Saved"); starts(date.of(2026, 5, 1)); }; };
+            cal.save(new file("team.ics"));
+            expect(files.text("team.ics").starts_with("BEGIN:VCALENDAR\r\n"));
+            back := ics.load(new file("team.ics"));
+            expect(back.events().at(0).title()).should_be("Saved");
+        }
+    }
+}

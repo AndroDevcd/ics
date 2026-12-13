@@ -1,0 +1,219 @@
+mod ics_tests_lines;
+
+import ( std.testing, std.io, ics )
+
+/**
+ * ics content lines (content_line, parameters): folding and unfolding at 75 octets, the split into name,
+ * parameters and value, quoting of parameter values, the TEXT escapes - icalendar's test_icalendar.py and
+ * test_unit.py cases as named rows.
+ */
+
+/** "x" repeated `n` times */
+def xs(n: _int64) : string {
+    return io_strings.repeat("x", n);
+}
+
+/** the parts of a parsed line as one text: name | sorted parameters | value */
+def parts(line: string) : string {
+    parsed := content_line.parse(line);
+    return parsed.name + " | " + parsed.params.to_ical() + " | " + parsed.value;
+}
+
+/** "" when `line` is refused, else the parts (for rows that must fail) */
+def refused(line: string) : bool {
+    try {
+        content_line.parse(line);
+    } catch(e: ics_exception) {
+        return true;
+    }
+    return false;
+}
+
+tests "ics.lines" {
+    tests "folding" {
+        test "a short line is left alone" {
+            expect(content_line.fold("foo")).should_be("foo");
+            expect(content_line.fold("Si meliora dies, ut vina, poemata reddit")).should_be("Si meliora dies, ut vina, poemata reddit");
+        }
+        test "a long line is folded before the 75th octet" {
+            ten := io_strings.repeat("123456789 ", 10);
+            expect(content_line.fold(ten)).should_be("123456789 123456789 123456789 123456789 123456789 123456789 123456789 1234\r\n 56789 123456789 123456789 ");
+            expect(content_line.fold("Lorem ipsum dolor sit amet, consectetur adipiscing elit. Vestibulum convallis imperdiet dui posuere."))
+                .should_be("Lorem ipsum dolor sit amet, consectetur adipiscing elit. Vestibulum conval\r\n lis imperdiet dui posuere.");
+            expect(content_line.fold("foobar", 4)).should_be("foo\r\n bar");
+        }
+        test "a line of exactly 148 characters folds without trouble" {
+            folded := content_line.fold(xs(148));
+            expect(content_line.unfold(folded).at(0)).should_be(xs(148));
+        }
+        test "a UTF-8 character is never split" {
+            cyrillic := "DESCRIPTION:АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЬЫЪЭЮЯ";
+            expect(content_line.fold(cyrillic)).should_be("DESCRIPTION:АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЬЫЪЭ\r\n ЮЯ");
+            line := xs(73) + "ë" + "\\n " + io_strings.repeat("y", 10);
+            folded := content_line.fold(line);
+            expect(io_strings.contains(folded, "ë"));
+            expect(content_line.unfold(folded).at(0)).should_be(line);
+        }
+        test "an escape is not split from its backslash" {
+            line := xs(73) + "\\n" + xs(10);
+            folded := content_line.fold(line);
+            expect(!io_strings.contains(folded, "\\\r\n n"));
+            expect(content_line.unfold(folded).at(0)).should_be(line);
+        }
+        test "a line break inside a line is refused" {
+            expect_throws<ics_exception>() { content_line.fold("1234\r\n\r\n1234"); };
+        }
+    }
+
+    tests "unfolding" {
+        test "a folded line is unfolded" {
+            expect(content_line.unfold("A short line\r\n").size()).should_be(1);
+            expect(content_line.unfold("A short line\r\n").at(0)).should_be("A short line");
+            expect(content_line.unfold("A faked\r\n  long line\r\n").at(0)).should_be("A faked long line");
+            lines := content_line.unfold("A faked\r\n  long line\r\nAnd another lin\r\n\te that is folded\r\n");
+            expect(lines.size()).should_be(2);
+            expect(lines.at(0)).should_be("A faked long line");
+            expect(lines.at(1)).should_be("And another line that is folded");
+        }
+        test "folding a line and unfolding it gives the line back" {
+            ten := io_strings.repeat("123456789 ", 10);
+            expect(content_line.unfold(content_line.fold(ten)).at(0)).should_be(ten);
+        }
+        test "a lone LF is a line end too" {
+            lines := content_line.unfold("A:1\nB:2\n C\n");
+            expect(lines.size()).should_be(2);
+            expect(lines.at(1)).should_be("B:2C");
+        }
+        test "a byte order mark is skipped" {
+            bom := new string(new _int8[] { 0 - 17, 0 - 69, 0 - 65 }, 0, 3);
+            expect(content_line.unfold(bom + "BEGIN:VCALENDAR\r\n").at(0)).should_be("BEGIN:VCALENDAR");
+        }
+    }
+
+    tests "parts" {
+        test "name, parameters and value" {
+            expect(parts("dtstart:20050101T120000")).should_be("dtstart |  | 20050101T120000");
+            expect(parts("dtstart;value=datetime:20050101T120000")).should_be("dtstart | VALUE=datetime | 20050101T120000");
+            expect(parts("ATTENDEE;CN=Max Rasmussen;ROLE=REQ-PARTICIPANT:MAILTO:maxm@example.com"))
+                .should_be("ATTENDEE | CN=\"Max Rasmussen\";ROLE=REQ-PARTICIPANT | MAILTO:maxm@example.com");
+            expect(parts("key;param=:value")).should_be("key | PARAM= | value");
+            expect(parts("key;param=\"pvalue\":value")).should_be("key | PARAM=pvalue | value");
+            expect(parts("key;param=pvalue:value")).should_be("key | PARAM=pvalue | value");
+            expect(parts("key;param=\"pValue\":value")).should_be("key | PARAM=pValue | value");
+        }
+        test "blanks around the delimiters and in the name are forgiven" {
+            expect(parts("REFRESH - INTERVAL; VALUE = DURATION:PT48H")).should_be("REFRESH-INTERVAL | VALUE=DURATION | PT48H");
+        }
+        test "a value with a colon is kept whole" {
+            line := content_line.parse("ATTENDEE;CN=Max Rasmussen;ROLE=REQ-PARTICIPANT:MAILTO:maxm@example.com");
+            expect(line.value).should_be("MAILTO:maxm@example.com");
+            expect(line.params.value("ROLE")!!).should_be("REQ-PARTICIPANT");
+            expect(line.params.value("cn")!!).should_be("Max Rasmussen");
+        }
+        test "a parameter in quotes may hold the delimiters and base 64" {
+            line := content_line.parse("X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-ADDRESS=\"Kaiserliche Hofburg, 1010 Wien\";X-APPLE-MAPKIT-HANDLE=CAESxQEZgr3QZXJyZWljaA==;X-APPLE-RADIUS=328.7978217977285;X-APPLE-REFERENCEFRAME=1;X-TITLE=Heldenplatz:geo:48.206686,16.363235");
+            expect(line.name).should_be("X-APPLE-STRUCTURED-LOCATION");
+            expect(line.value).should_be("geo:48.206686,16.363235");
+            expect(line.params.value("X-ADDRESS")!!).should_be("Kaiserliche Hofburg, 1010 Wien");
+            expect(line.params.value("X-APPLE-MAPKIT-HANDLE")!!).should_be("CAESxQEZgr3QZXJyZWljaA==");
+            expect(line.params.value("X-APPLE-RADIUS")!!).should_be("328.7978217977285");
+            expect(line.params.value("X-TITLE")!!).should_be("Heldenplatz");
+            expect(line.params.size()).should_be(6);
+        }
+        test "a parameter with several values" {
+            line := content_line.parse("ATTENDEE;DELEGATED-TO=\"mailto:jdoe@example.com\",\"mailto:jqpublic@example.com\":mailto:jsmith@example.com");
+            values := line.params.values_of("DELEGATED-TO");
+            expect(values.size()).should_be(2);
+            expect(values.at(1)).should_be("mailto:jqpublic@example.com");
+            expect(line.to_string()!!).should_be("ATTENDEE;DELEGATED-TO=\"mailto:jdoe@example.com\",\"mailto:jqpublic@example.com\":mailto:jsmith@example.com");
+        }
+        test "an escaped quote inside a quoted value (RFC 2445 style)" {
+            line := content_line.parse("ATTENDEE;CN=\"Qu\\\"ote\":mailto:a@b.c");
+            expect(line.params.value("CN")!!).should_be("Qu\"ote");
+            expect(line.value).should_be("mailto:a@b.c");
+        }
+        test "RFC 6868 escapes in parameter values" {
+            line := content_line.parse("ATTENDEE;CN=George Herman ^'Babe^' Ruth:mailto:babe@example.com");
+            expect(line.params.value("CN")!!).should_be("George Herman \"Babe\" Ruth");
+            other := content_line.parse("X-PARAM;NEWLINE=^n;ALL=^^^'^n;UNKNOWN=^a^ ^asd:asd");
+            expect(other.params.value("NEWLINE")!!).should_be("\n");
+            expect(other.params.value("ALL")!!).should_be("^\"\n");
+            expect(other.params.value("UNKNOWN")!!).should_be("^a^ ^asd");
+        }
+        test "lines that cannot be split are refused" {
+            expect(refused("ATTENDEE;maxm@example.com"));
+            expect(refused(":maxm@example.com"));
+            expect(refused("k;:no param"));
+            expect(refused("ATTENDEE;CN=\"never closed:mailto:a@b.c;x=y"));
+            expect(refused("no delimiter at all"));
+            expect(refused("bad name!:x"));
+        }
+    }
+
+    tests "writing" {
+        test "parameters with blanks or delimiters are quoted and sorted" {
+            params := new parameters().put("ROLE", "REQ-PARTICIPANT").put("CN", "Max Rasmussen");
+            line := new content_line("ATTENDEE", params, "MAILTO:maxm@example.com");
+            expect(line.to_string()!!).should_be("ATTENDEE;CN=\"Max Rasmussen\";ROLE=REQ-PARTICIPANT:MAILTO:maxm@example.com");
+            expect(new content_line("ATTENDEE", new parameters(), "MAILTO:maxm@example.com").to_string()!!).should_be("ATTENDEE:MAILTO:maxm@example.com");
+            expect(new content_line("SUMMARY", new parameters(), "INternational char æ ø å").to_string()!!).should_be("SUMMARY:INternational char æ ø å");
+        }
+        test "quoting rules" {
+            expect(parameters.quote("Max", false)).should_be("Max");
+            expect(parameters.quote("Rasmussen, Max", false)).should_be("\"Rasmussen, Max\"");
+            expect(parameters.quote("name:value", false)).should_be("\"name:value\"");
+            expect(parameters.quote("ends in backslash\\", false)).should_be("\"ends in backslash\\\"");
+            expect(parameters.quote("plain", true)).should_be("\"plain\"");
+        }
+        test "parameters that are always quoted, and CN with an apostrophe" {
+            params := new parameters().put("ALTREP", "cid:part1.0001@example.org").put("CN", "O'Brien");
+            expect(params.to_ical()).should_be("ALTREP=\"cid:part1.0001@example.org\";CN=\"O'Brien\"");
+            expect(new parameters().put("CN", "Max").to_ical()).should_be("CN=Max");
+        }
+        test "a double quote inside a value becomes ^' and a line end ^n" {
+            params := new parameters().put("CN", "George Herman \"Babe\" Ruth").put("X-NOTE", "a\nb").put("X-CARET", "a^b");
+            expect(params.to_ical()).should_be("CN=\"George Herman ^'Babe^' Ruth\";X-CARET=a^^b;X-NOTE=a^nb");
+        }
+        test "TZID=UTC is not written" {
+            expect(new parameters().put("TZID", "UTC").put("VALUE", "DATE-TIME").to_ical()).should_be("VALUE=DATE-TIME");
+        }
+        test "the order of the file is kept when asked" {
+            line := content_line.parse("X-FOOBAR;C=one;A=two;B=three:helloworld.");
+            expect(line.to_text(false)).should_be("X-FOOBAR;C=one;A=two;B=three:helloworld.");
+            expect(line.to_text(true)).should_be("X-FOOBAR;A=two;B=three;C=one:helloworld.");
+        }
+        test "splitting on quotes" {
+            parts := content_line.split_quoted("Max,Moller,\"Rasmussen, Max\"", ',');
+            expect(parts.size()).should_be(3);
+            expect(parts.at(2)).should_be("\"Rasmussen, Max\"");
+            expect(content_line.split_quoted("X-SOMETHING=ABCDE==", '=').size()).should_be(4);
+            expect(content_line.split_quoted(",,,", ',').size()).should_be(4);
+        }
+    }
+
+    tests "text_escapes" {
+        test "escaping" {
+            expect(content_line.escape("Simple text")).should_be("Simple text");
+            expect(content_line.escape("Text ; with escaped, chars")).should_be("Text \\; with escaped\\, chars");
+            expect(content_line.escape("Text with escaped\\N chars")).should_be("Text with escaped\\n chars");
+            expect(content_line.escape("Paragraph one\n\nParagraph two")).should_be("Paragraph one\\n\\nParagraph two");
+            expect(content_line.escape("a\r\nb\rc")).should_be("a\\nb\\nc");
+            expect(content_line.escape("back\\slash")).should_be("back\\\\slash");
+        }
+        test "unescaping" {
+            expect(content_line.unescape("Text \\; with escaped\\, chars")).should_be("Text ; with escaped, chars");
+            expect(content_line.unescape("A string with\\; some\\\\ characters in\\it")).should_be("A string with; some\\ characters in\\it");
+            expect(content_line.unescape("line\\none\\Ntwo")).should_be("line\none\ntwo");
+            expect(content_line.unescape("colon\\:kept")).should_be("colon:kept");
+            expect(content_line.unescape("http://x/%3A")).should_be("http://x/%3A");
+        }
+        test "a value split at unescaped commas" {
+            parts := content_line.split_unescaped("foo\\, bar,baz", ',');
+            expect(parts.size()).should_be(2);
+            expect(content_line.unescape(parts.at(0))).should_be("foo, bar");
+            expect(parts.at(1)).should_be("baz");
+            expect(content_line.split_unescaped("a\\,b\\,c", ',').size()).should_be(1);
+            expect(content_line.split_unescaped("", ',').size()).should_be(1);
+        }
+    }
+}

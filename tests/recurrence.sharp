@@ -1,0 +1,399 @@
+mod ics_tests_recurrence;
+
+import ( std.testing, std.io, std.time, ics )
+
+/**
+ * ics recurrence (recurrence, recurrence_iterator, recurrence_set): python-dateutil's test_rrule.py as data
+ * (tests/data/rrule_cases.txt, one case per test method), the cases of its Python-only API ported by hand, the
+ * examples of RFC 5545 section 3.8.5.3, and the RRULE text rules of icalendar's test_prop_vRecur.
+ */
+
+/** dateutil's test_rrule.py as named cases, carried into the test program (the notice is tests/data/LICENSE-dateutil.txt) */
+@embed_dir("data", "*.txt")
+class rrule_data { }
+
+/** one case of rrule_cases.txt: its name, its lines, and what it expects */
+class rrule_case {
+    name : string = "";
+    lines : list<string> = new list<string>();
+    /** "dates" with `dates`, "error", or "count" with `count` */
+    expectation : string = "";
+    dates : list<string> = new list<string>();
+    count : _int64 = 0;
+
+    /** the lines as one recurrence text */
+    def text() : string {
+        return io_strings.join(lines, "\n");
+    }
+}
+
+/** every case of rrule_cases.txt */
+def rrule_cases() : list<rrule_case> {
+    result := new list<rrule_case>();
+    current : rrule_case? = null;
+    foreach(line in io_strings.split_lines(fs_utils.read_text(rrule_data.files(), "rrule_cases.txt"))) {
+        trimmed : string = io_strings.trim(line);
+        if(trimmed == "" || trimmed.starts_with("#")) {
+            continue;
+        }
+        if(trimmed.starts_with("case ")) {
+            made := new rrule_case();
+            made.name = trimmed.substring(5, trimmed.size());
+            result.add(made);
+            current = made;
+            continue;
+        }
+        if(trimmed == "expect" || trimmed.starts_with("expect ")) {
+            rest : string = "";
+            if(trimmed.size() > 7) {
+                rest = trimmed.substring(7, trimmed.size());
+            }
+            if(rest == "error") {
+                current!!.expectation = "error";
+            } else if(rest.starts_with("count ")) {
+                current!!.expectation = "count";
+                current!!.count = io_strings.parse_number(rest.substring(6, rest.size()));
+            } else {
+                current!!.expectation = "dates";
+                foreach(d in io_strings.split(rest, ',')) {
+                    if(d != "") { current!!.dates.add(d); }
+                }
+            }
+            continue;
+        }
+        current!!.lines.add(line);
+    }
+    return result;
+}
+
+/** the occurrences of a case's text as "YYYYMMDDTHHMMSS,..." (at most `limit`) */
+def expand(text: string, limit: _int64) : string {
+    found : list<ics_time> = recurrence_set.parse(text).first(limit);
+    parts := new list<string>();
+    foreach(at in found) {
+        parts.add(at.as_date_time().to_ical());
+    }
+    return io_strings.join(parts, ",");
+}
+
+/** the ics_time of "19970902T090000" */
+def at(text: string) : ics_time {
+    return ics_time.parse(text);
+}
+
+/** the dates of a list as "YYYYMMDDTHHMMSS,..." */
+def joined(found: list<ics_time>) : string {
+    parts := new list<string>();
+    foreach(a in found) {
+        parts.add(a.as_date_time().to_ical());
+    }
+    return io_strings.join(parts, ",");
+}
+
+/** runs one dateutil case: "" when it passes, else the case's name and what went wrong */
+def run_case(c: rrule_case) : string {
+    if(c.expectation == "error") {
+        try {
+            expand(c.text(), 1000);
+        } catch(e: ics_exception) {
+            return "";
+        } catch(e: date_time_exception) {
+            return "";
+        }
+        return c.name + ": expected an error, got occurrences";
+    }
+    try {
+        if(c.expectation == "count") {
+            found : _int64 = recurrence_set.parse(c.text()).count();
+            if(found != c.count) {
+                return c.name + ": expected " + c.count + " occurrences, got " + found;
+            }
+            return "";
+        }
+        wanted : string = io_strings.join(c.dates, ",");
+        got : string = expand(c.text(), c.dates.size() + 1);
+        if(got != wanted) {
+            return c.name + ": expected [" + wanted + "], got [" + got + "]";
+        }
+    } catch(e: exception) {
+        return c.name + ": " + e.get_message();
+    }
+    return "";
+}
+
+/** the RFC's recurring event: DTSTART;TZID=America/New_York plus the rule, the first `limit` occurrences */
+def rfc(dtstart: string, rule: string, limit: _int64) : string {
+    e := new event();
+    e.starts(ics_time.of_zone(ics_time.parse(dtstart).date_time(), "America/New_York"));
+    e.repeats(recurrence.parse(rule));
+    return joined(e.occurrences(limit));
+}
+
+tests "ics.recurrence" {
+    tests "dateutil" {
+        test "every case of test_rrule.py in rrule_cases.txt passes" {
+            cases : list<rrule_case> = rrule_cases();
+            expect(cases.size()).should_be_above(250);
+            failures := new list<string>();
+            foreach(c in cases) {
+                outcome : string = run_case(c);
+                if(outcome != "") {
+                    failures.add(outcome);
+                }
+            }
+            note("cases", cases.size());
+            expect(io_strings.join(failures, "\n")).should_be("");
+        }
+    }
+
+    tests "set_operations" {
+        test "testMonthlyByWeekDay: the third Monday between two dates" {
+            r := recurrence.parse("FREQ=MONTHLY;BYDAY=+3MO");
+            set_of := recurrence_set.of(at("19970901T000000")).rule(r);
+            expect(joined(set_of.between(at("19970901T000000"), at("19971201T000000"), false))).should_be("19970915T000000,19971020T000000,19971117T000000");
+        }
+        test "testBetween and testBetweenInc" {
+            daily := recurrence_set.of(at("19970902T090000")).rule(recurrence.parse("FREQ=DAILY"));
+            expect(joined(daily.between(at("19970902T090000"), at("19970906T090000"), false))).should_be("19970903T090000,19970904T090000,19970905T090000");
+            expect(joined(daily.between(at("19970902T090000"), at("19970906T090000"), true))).should_be("19970902T090000,19970903T090000,19970904T090000,19970905T090000,19970906T090000");
+        }
+        test "testBefore, testBeforeInc, testAfter, testAfterInc" {
+            daily := recurrence_set.of(at("19970902T090000")).rule(recurrence.parse("FREQ=DAILY"));
+            expect(daily.before(at("19970905T090000"), false)!!.to_ical()).should_be("19970904T090000");
+            expect(daily.before(at("19970905T090000"), true)!!.to_ical()).should_be("19970905T090000");
+            expect(daily.after(at("19970904T090000"), false)!!.to_ical()).should_be("19970905T090000");
+            expect(daily.after(at("19970904T090000"), true)!!.to_ical()).should_be("19970904T090000");
+        }
+        test "testXAfter and testXAfterInc" {
+            daily := recurrence_set.of(at("19970902T090000")).rule(recurrence.parse("FREQ=DAILY"));
+            found := daily.after(at("19970908T090000"), false, 12);
+            expect(found.size()).should_be(12);
+            expect(found.at(0).to_ical()).should_be("19970909T090000");
+            expect(found.at(11).to_ical()).should_be("19970920T090000");
+            inclusive := daily.after(at("19970908T090000"), true, 12);
+            expect(inclusive.at(0).to_ical()).should_be("19970908T090000");
+            expect(inclusive.at(11).to_ical()).should_be("19970919T090000");
+        }
+        test "testGetItem, testGetItemNeg, testGetItemSlice, testCount, testCountZero" {
+            three := recurrence_set.of(at("19970902T090000")).rule(recurrence.parse("FREQ=DAILY;COUNT=3"));
+            all := three.all(10);
+            expect(all.at(0).to_ical()).should_be("19970902T090000");
+            expect(all.at(all.size() - 1).to_ical()).should_be("19970904T090000");
+            expect(recurrence_set.of(at("19970902T090000")).rule(recurrence.parse("FREQ=DAILY")).first(2).at(1).to_ical()).should_be("19970903T090000");
+            expect(three.count()).should_be(3);
+            expect(recurrence_set.of(at("19970902T090000")).rule(recurrence.parse("FREQ=YEARLY;COUNT=0")).count()).should_be(0);
+        }
+        test "testContains and testContainsNot" {
+            three := recurrence_set.of(at("19970902T090000")).rule(recurrence.parse("FREQ=DAILY;COUNT=3"));
+            expect(three.contains(at("19970903T090000")));
+            expect(!three.contains(at("19970903T100000")));
+            expect(!three.contains(at("19970905T090000")));
+        }
+        test "testSetRRuleCount, testSetRDateCount, testSetExRuleCount, testSetExDateCount: rules with their own starts" {
+            a := recurrence.parse("FREQ=YEARLY;COUNT=2;BYDAY=TH").occurrences(at("19830401T000000"), 10);
+            b := recurrence.parse("FREQ=WEEKLY;COUNT=4;BYDAY=FR").occurrences(at("19910603T000000"), 10);
+            together := new recurrence_set();
+            foreach(x in a) { together.date(x); }
+            foreach(x in b) { together.date(x); }
+            expect(together.count()).should_be(6);
+            c := recurrence.parse("FREQ=MONTHLY;COUNT=3").occurrences(at("19940103T000000"), 10);
+            foreach(x in c) { together.date(x); }
+            expect(together.count()).should_be(9);
+            together.date(at("19930214T000000"));
+            expect(together.count()).should_be(10);
+            // an exclusion rule with its own start: its dates taken out (testSetExRuleCount: 6 -> 4)
+            six := new recurrence_set();
+            foreach(x in a) { six.date(x); }
+            foreach(x in b) { six.date(x); }
+            expect(six.count()).should_be(6);
+            foreach(x in recurrence.parse("FREQ=WEEKLY;COUNT=2;INTERVAL=2").occurrences(at("19910614T000000"), 10)) { six.exclude(x); }
+            expect(six.count()).should_be(4);
+            // one date taken out (testSetExDateCount: 6 -> 5)
+            again := new recurrence_set();
+            foreach(x in a) { again.date(x); }
+            foreach(x in b) { again.date(x); }
+            again.exclude(at("19910628T000000"));
+            expect(again.count()).should_be(5);
+        }
+        test "testStrWithTZID and testStrUntilWithTZ: a zoned start, an UNTIL in UTC" {
+            found := recurrence_set.parse("DTSTART;TZID=America/New_York:19970902T090000\nRRULE:FREQ=YEARLY;COUNT=3\n").first(5);
+            expect(joined(found)).should_be("19970902T090000,19980902T090000,19990902T090000");
+            expect(found.at(0).zone()!!).should_be("America/New_York");
+            with_until := recurrence_set.parse("DTSTART;TZID=America/New_York:19970101T000000\nRRULE:FREQ=YEARLY;UNTIL=19990101T000000Z\n");
+            with_until.zone(zone_sources.of("America/New_York"));
+            expect(joined(with_until.first(5))).should_be("19970101T000000,19980101T000000");
+        }
+        test "testStrSetExDateWithTZID: EXDATEs in the same zone" {
+            text := "DTSTART;TZID=Europe/Brussels:19970902T090000\nRRULE:FREQ=YEARLY;COUNT=6;BYDAY=TU,TH\nEXDATE;TZID=Europe/Brussels:19970904T090000\nEXDATE;TZID=Europe/Brussels:19970911T090000\nEXDATE;TZID=Europe/Brussels:19970918T090000\n";
+            expect(expand(text, 10)).should_be("19970902T090000,19970909T090000,19970916T090000");
+        }
+        test "testStrWithConflictingTZID and testStrUntilMustBeUTC are refused" {
+            expect_throws<ics_exception>() { recurrence_set.parse("DTSTART;TZID=America/New_York:19970902T090000Z\nRRULE:FREQ=YEARLY;COUNT=3\n"); };
+            expect_throws<ics_exception>() { recurrence_set.parse("DTSTART;TZID=America/New_York:19970902T090000\nRRULE:FREQ=YEARLY;UNTIL=19990101T000000;BYDAY=1TU,-1TH\n"); };
+        }
+        test "an event converts an EXDATE in UTC to its own zone" {
+            e := new event();
+            e.starts(ics_time.of_zone(date_time.of(1997, 9, 2, 9, 0), "Europe/Brussels"));
+            e.repeats(recurrence.parse("FREQ=DAILY;COUNT=3"));
+            e.exclude(ics_time.of_utc(date_time.of(1997, 9, 3, 7, 0)));          // 09:00 in Brussels (CEST)
+            expect(joined(e.occurrences(10))).should_be("19970902T090000,19970904T090000");
+        }
+    }
+
+    tests "rfc_5545_examples" {
+        test "3.8.5.3: daily, every other day, every 10 days, until" {
+            expect(rfc("19970902T090000", "FREQ=DAILY;COUNT=10", 20)).should_be("19970902T090000,19970903T090000,19970904T090000,19970905T090000,19970906T090000,19970907T090000,19970908T090000,19970909T090000,19970910T090000,19970911T090000");
+            expect(rfc("19970902T090000", "FREQ=DAILY;UNTIL=19971224T000000Z", 200).size()).should_be(113 * 16 - 1);
+            expect(rfc("19970902T090000", "FREQ=DAILY;INTERVAL=2", 4)).should_be("19970902T090000,19970904T090000,19970906T090000,19970908T090000");
+            expect(rfc("19970902T090000", "FREQ=DAILY;INTERVAL=10;COUNT=5", 10)).should_be("19970902T090000,19970912T090000,19970922T090000,19971002T090000,19971012T090000");
+        }
+        test "3.8.5.3: every day in January for 3 years, two ways" {
+            a := rfc("19980101T090000", "FREQ=YEARLY;UNTIL=20000131T140000Z;BYMONTH=1;BYDAY=SU,MO,TU,WE,TH,FR,SA", 100);
+            b := rfc("19980101T090000", "FREQ=DAILY;UNTIL=20000131T140000Z;BYMONTH=1", 100);
+            expect(a).should_be(b);
+            expect(io_strings.split(a, ',').size()).should_be(93);
+            expect(io_strings.split(a, ',').at(92)).should_be("20000131T090000");
+        }
+        test "3.8.5.3: weekly rules" {
+            expect(rfc("19970902T090000", "FREQ=WEEKLY;COUNT=10", 20)).should_be("19970902T090000,19970909T090000,19970916T090000,19970923T090000,19970930T090000,19971007T090000,19971014T090000,19971021T090000,19971028T090000,19971104T090000");
+            expect(io_strings.split(rfc("19970902T090000", "FREQ=WEEKLY;UNTIL=19971224T000000Z", 50), ',').size()).should_be(17);
+            expect(rfc("19970902T090000", "FREQ=WEEKLY;INTERVAL=2;WKST=SU", 11)).should_be("19970902T090000,19970916T090000,19970930T090000,19971014T090000,19971028T090000,19971111T090000,19971125T090000,19971209T090000,19971223T090000,19980106T090000,19980120T090000");
+            expect(rfc("19970902T090000", "FREQ=WEEKLY;UNTIL=19971007T000000Z;WKST=SU;BYDAY=TU,TH", 20)).should_be("19970902T090000,19970904T090000,19970909T090000,19970911T090000,19970916T090000,19970918T090000,19970923T090000,19970925T090000,19970930T090000,19971002T090000");
+            expect(rfc("19970902T090000", "FREQ=WEEKLY;COUNT=10;WKST=SU;BYDAY=TU,TH", 20)).should_be("19970902T090000,19970904T090000,19970909T090000,19970911T090000,19970916T090000,19970918T090000,19970923T090000,19970925T090000,19970930T090000,19971002T090000");
+            expect(rfc("19970901T090000", "FREQ=WEEKLY;INTERVAL=2;UNTIL=19971224T000000Z;WKST=SU;BYDAY=MO,WE,FR", 40)).should_be("19970901T090000,19970903T090000,19970905T090000,19970915T090000,19970917T090000,19970919T090000,19970929T090000,19971001T090000,19971003T090000,19971013T090000,19971015T090000,19971017T090000,19971027T090000,19971029T090000,19971031T090000,19971110T090000,19971112T090000,19971114T090000,19971124T090000,19971126T090000,19971128T090000,19971208T090000,19971210T090000,19971212T090000,19971222T090000");
+            expect(rfc("19970902T090000", "FREQ=WEEKLY;INTERVAL=2;COUNT=8;WKST=SU;BYDAY=TU,TH", 20)).should_be("19970902T090000,19970904T090000,19970916T090000,19970918T090000,19970930T090000,19971002T090000,19971014T090000,19971016T090000");
+        }
+        test "3.8.5.3: monthly rules by weekday" {
+            expect(rfc("19970905T090000", "FREQ=MONTHLY;COUNT=10;BYDAY=1FR", 20)).should_be("19970905T090000,19971003T090000,19971107T090000,19971205T090000,19980102T090000,19980206T090000,19980306T090000,19980403T090000,19980501T090000,19980605T090000");
+            expect(rfc("19970905T090000", "FREQ=MONTHLY;UNTIL=19971224T000000Z;BYDAY=1FR", 20)).should_be("19970905T090000,19971003T090000,19971107T090000,19971205T090000");
+            expect(rfc("19970907T090000", "FREQ=MONTHLY;INTERVAL=2;COUNT=10;BYDAY=1SU,-1SU", 20)).should_be("19970907T090000,19970928T090000,19971102T090000,19971130T090000,19980104T090000,19980125T090000,19980301T090000,19980329T090000,19980503T090000,19980531T090000");
+            expect(rfc("19970922T090000", "FREQ=MONTHLY;COUNT=6;BYDAY=-2MO", 20)).should_be("19970922T090000,19971020T090000,19971117T090000,19971222T090000,19980119T090000,19980216T090000");
+            expect(rfc("19970902T090000", "FREQ=MONTHLY;INTERVAL=2;BYDAY=TU", 18)).should_be("19970902T090000,19970909T090000,19970916T090000,19970923T090000,19970930T090000,19971104T090000,19971111T090000,19971118T090000,19971125T090000,19980106T090000,19980113T090000,19980120T090000,19980127T090000,19980303T090000,19980310T090000,19980317T090000,19980324T090000,19980331T090000");
+        }
+        test "3.8.5.3: monthly rules by day of the month" {
+            expect(rfc("19970928T090000", "FREQ=MONTHLY;BYMONTHDAY=-3", 6)).should_be("19970928T090000,19971029T090000,19971128T090000,19971229T090000,19980129T090000,19980226T090000");
+            expect(rfc("19970902T090000", "FREQ=MONTHLY;COUNT=10;BYMONTHDAY=2,15", 20)).should_be("19970902T090000,19970915T090000,19971002T090000,19971015T090000,19971102T090000,19971115T090000,19971202T090000,19971215T090000,19980102T090000,19980115T090000");
+            expect(rfc("19970930T090000", "FREQ=MONTHLY;COUNT=10;BYMONTHDAY=1,-1", 20)).should_be("19970930T090000,19971001T090000,19971031T090000,19971101T090000,19971130T090000,19971201T090000,19971231T090000,19980101T090000,19980131T090000,19980201T090000");
+            expect(rfc("19970910T090000", "FREQ=MONTHLY;INTERVAL=18;COUNT=10;BYMONTHDAY=10,11,12,13,14,15", 20)).should_be("19970910T090000,19970911T090000,19970912T090000,19970913T090000,19970914T090000,19970915T090000,19990310T090000,19990311T090000,19990312T090000,19990313T090000");
+        }
+        test "3.8.5.3: yearly rules" {
+            expect(rfc("19970610T090000", "FREQ=YEARLY;COUNT=10;BYMONTH=6,7", 20)).should_be("19970610T090000,19970710T090000,19980610T090000,19980710T090000,19990610T090000,19990710T090000,20000610T090000,20000710T090000,20010610T090000,20010710T090000");
+            expect(rfc("19970310T090000", "FREQ=YEARLY;INTERVAL=2;COUNT=10;BYMONTH=1,2,3", 20)).should_be("19970310T090000,19990110T090000,19990210T090000,19990310T090000,20010110T090000,20010210T090000,20010310T090000,20030110T090000,20030210T090000,20030310T090000");
+            expect(rfc("19970101T090000", "FREQ=YEARLY;INTERVAL=3;COUNT=10;BYYEARDAY=1,100,200", 20)).should_be("19970101T090000,19970410T090000,19970719T090000,20000101T090000,20000409T090000,20000718T090000,20030101T090000,20030410T090000,20030719T090000,20060101T090000");
+            expect(rfc("19970519T090000", "FREQ=YEARLY;BYDAY=20MO", 3)).should_be("19970519T090000,19980518T090000,19990517T090000");
+            expect(rfc("19970512T090000", "FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO", 3)).should_be("19970512T090000,19980511T090000,19990517T090000");
+            expect(rfc("19970313T090000", "FREQ=YEARLY;BYMONTH=3;BYDAY=TH", 11)).should_be("19970313T090000,19970320T090000,19970327T090000,19980305T090000,19980312T090000,19980319T090000,19980326T090000,19990304T090000,19990311T090000,19990318T090000,19990325T090000");
+            expect(rfc("19970605T090000", "FREQ=YEARLY;BYDAY=TH;BYMONTH=6,7,8", 15)).should_be("19970605T090000,19970612T090000,19970619T090000,19970626T090000,19970703T090000,19970710T090000,19970717T090000,19970724T090000,19970731T090000,19970807T090000,19970814T090000,19970821T090000,19970828T090000,19980604T090000,19980611T090000");
+            expect(rfc("19961105T090000", "FREQ=YEARLY;INTERVAL=4;BYMONTH=11;BYDAY=TU;BYMONTHDAY=2,3,4,5,6,7,8", 3)).should_be("19961105T090000,20001107T090000,20041102T090000");
+        }
+        test "3.8.5.3: Friday the 13th, with the start taken out by an EXDATE" {
+            e := new event();
+            e.starts(ics_time.of_zone(ics_time.parse("19970902T090000").date_time(), "America/New_York"));
+            e.exclude(ics_time.of_zone(ics_time.parse("19970902T090000").date_time(), "America/New_York"));
+            e.repeats(recurrence.parse("FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13"));
+            expect(joined(e.occurrences(5))).should_be("19980213T090000,19980313T090000,19981113T090000,19990813T090000,20001013T090000");
+        }
+        test "3.8.5.3: the first Saturday after the first Sunday, and BYSETPOS" {
+            expect(rfc("19970913T090000", "FREQ=MONTHLY;BYDAY=SA;BYMONTHDAY=7,8,9,10,11,12,13", 10)).should_be("19970913T090000,19971011T090000,19971108T090000,19971213T090000,19980110T090000,19980207T090000,19980307T090000,19980411T090000,19980509T090000,19980613T090000");
+            expect(rfc("19970904T090000", "FREQ=MONTHLY;COUNT=3;BYDAY=TU,WE,TH;BYSETPOS=3", 10)).should_be("19970904T090000,19971007T090000,19971106T090000");
+            expect(rfc("19970929T090000", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-2", 7)).should_be("19970929T090000,19971030T090000,19971127T090000,19971230T090000,19980129T090000,19980226T090000,19980330T090000");
+        }
+        test "3.8.5.3: hourly and minutely rules" {
+            // the RFC writes UNTIL=19970902T170000Z and lists 09:00, 12:00, 15:00 EDT; 17:00Z is 13:00 EDT, so the
+            // UNTIL that gives the listed three is 21:00Z (an erratum of the RFC)
+            expect(rfc("19970902T090000", "FREQ=HOURLY;INTERVAL=3;UNTIL=19970902T210000Z", 10)).should_be("19970902T090000,19970902T120000,19970902T150000");
+            expect(rfc("19970902T090000", "FREQ=MINUTELY;INTERVAL=15;COUNT=6", 10)).should_be("19970902T090000,19970902T091500,19970902T093000,19970902T094500,19970902T100000,19970902T101500");
+            expect(rfc("19970902T090000", "FREQ=MINUTELY;INTERVAL=90;COUNT=4", 10)).should_be("19970902T090000,19970902T103000,19970902T120000,19970902T133000");
+            a := rfc("19970902T090000", "FREQ=DAILY;BYHOUR=9,10,11,12,13,14,15,16;BYMINUTE=0,20,40", 48);
+            b := rfc("19970902T090000", "FREQ=MINUTELY;INTERVAL=20;BYHOUR=9,10,11,12,13,14,15,16", 48);
+            expect(a).should_be(b);
+            expect(io_strings.split(a, ',').at(23)).should_be("19970902T164000");
+            expect(io_strings.split(a, ',').at(24)).should_be("19970903T090000");
+        }
+        test "3.8.5.3: WKST changes which Tuesday and Sunday an every-other-week rule picks" {
+            expect(rfc("19970805T090000", "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO", 10)).should_be("19970805T090000,19970810T090000,19970819T090000,19970824T090000");
+            expect(rfc("19970805T090000", "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU", 10)).should_be("19970805T090000,19970817T090000,19970819T090000,19970831T090000");
+        }
+        test "3.8.5.3: an instance on a day that does not exist is skipped" {
+            expect(rfc("20070115T090000", "FREQ=MONTHLY;BYMONTHDAY=15,30;COUNT=5", 10)).should_be("20070115T090000,20070130T090000,20070215T090000,20070315T090000,20070330T090000");
+        }
+    }
+
+    tests "text" {
+        test "a rule is written in the order of the RFC" {
+            expect(recurrence.parse("FREQ=YEARLY;INTERVAL=2;BYMONTH=1;BYDAY=SU;BYHOUR=8,9;BYMINUTE=30").to_string()!!)
+                .should_be("FREQ=YEARLY;INTERVAL=2;BYMINUTE=30;BYHOUR=8,9;BYDAY=SU;BYMONTH=1");
+            expect(recurrence.parse("FREQ=DAILY;INTERVAL=2;COUNT=10").to_string()!!).should_be("FREQ=DAILY;COUNT=10;INTERVAL=2");
+            expect(recurrence.parse("FREQ=YEARLY;INTERVAL=2;BYMONTH=1;BYDAY=-SU;BYHOUR=8,9;BYMINUTE=30").to_string()!!)
+                .should_be("FREQ=YEARLY;INTERVAL=2;BYMINUTE=30;BYHOUR=8,9;BYDAY=SU;BYMONTH=1");
+            expect(recurrence.parse("FREQ=WEEKLY;INTERVAL=1;BYWEEKDAY=TH").to_string()!!).should_be("FREQ=WEEKLY;INTERVAL=1;BYDAY=TH");
+            expect(recurrence.parse("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1").to_string()!!).should_be("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1");
+            expect(recurrence.parse("FREQ=DAILY;COUNT=10;BYSECOND=0,15,30,45").to_string()!!).should_be("FREQ=DAILY;COUNT=10;BYSECOND=0,15,30,45");
+        }
+        test "a rule built with the setters" {
+            r := recurrence.of(frequency.daily).times(10);
+            r.by_second(new _int64[] { 0, 15, 30, 45 });
+            expect(r.to_string()!!).should_be("FREQ=DAILY;COUNT=10;BYSECOND=0,15,30,45");
+            expect(recurrence.of(frequency.daily).until(date_time.of(2005, 1, 1, 12, 0)).to_string()!!).should_be("FREQ=DAILY;UNTIL=20050101T120000");
+            expect(recurrence.of(frequency.monthly).on(day_of_week.friday, 0 - 1).times(6).to_string()!!).should_be("FREQ=MONTHLY;COUNT=6;BYDAY=-1FR");
+            expect(recurrence.of(frequency.weekly).on(day_of_week.monday, day_of_week.wednesday, day_of_week.friday).until(date.of(2026, 6, 30)).to_string()!!)
+                .should_be("FREQ=WEEKLY;UNTIL=20260630;BYDAY=MO,WE,FR");
+            expect(recurrence.of(frequency.yearly).every(2).by_month(new _int64[] { 1, 3 }).week_starts(day_of_week.sunday).to_string()!!)
+                .should_be("FREQ=YEARLY;INTERVAL=2;BYMONTH=1,3;WKST=SU");
+        }
+        test "COUNT and WKST are read as icalendar's accessors read them" {
+            expect(recurrence.parse("FREQ=DAILY").count).should_be(0 - 1);
+            expect(recurrence.parse("FREQ=DAILY;COUNT=10").count).should_be(10);
+            expect(recurrence.parse("FREQ=DAILY;COUNT=0").count).should_be(0);
+            expect(recurrence.parse("FREQ=DAILY;COUNT=0").to_string()!!).should_be("FREQ=DAILY;COUNT=0");
+            expect(recurrence.parse("FREQ=WEEKLY;WKST=SU").wkst).should_be(6);
+            expect(!recurrence.parse("FREQ=WEEKLY").wkst_given);
+            expect(recurrence.parse("FREQ=WEEKLY;WKST=SU").to_string()!!).should_be("FREQ=WEEKLY;WKST=SU");
+        }
+        test "unknown parts are kept as text and written after the known ones, sorted" {
+            expect(recurrence.parse("FREQ=MONTHLY;BYOTHER=TEXT;BYEASTER=-3").to_string()!!).should_be("FREQ=MONTHLY;BYEASTER=-3;BYOTHER=TEXT");
+            expect(recurrence.parse("RSCALE=GREGORIAN;FREQ=YEARLY;SKIP=FORWARD").to_string()!!).should_be("FREQ=YEARLY;RSCALE=GREGORIAN;SKIP=FORWARD");
+        }
+        test "a trailing semicolon and lower case are forgiven" {
+            expect(recurrence.parse("FREQ=YEARLY;BYMONTH=11;BYDAY=1SU;").to_string()!!).should_be("FREQ=YEARLY;BYDAY=+1SU;BYMONTH=11");
+            expect(recurrence.parse("freq=yearly;count=3").to_string()!!).should_be("FREQ=YEARLY;COUNT=3");
+        }
+        test "rules that are refused" {
+            expect_throws<ics_exception>() { recurrence.parse("BYDAY=12"); };
+            expect_throws<ics_exception>() { recurrence.parse("FREQ=DAILY;COUNT=abc"); };
+            expect_throws<ics_exception>() { recurrence.parse("FREQ=BOGUS"); };
+            expect_throws<ics_exception>() { recurrence.parse("FREQ=WEEKLY;BYDAY=;WKST=SU"); };
+            expect_throws<ics_exception>() { recurrence.parse("FREQ=WEEKLY;BYDAY=-1OK;WKST=SU"); };
+            expect_throws<ics_exception>() { recurrence.parse("FREQ=YEARLY;UNTIL=TheCowsComeHome"); };
+            expect_throws<ics_exception>() { recurrence.parse("FREQ=MONTHLY;BYSETPOS=0"); };
+            expect_throws<ics_exception>() { recurrence.parse("FREQ=MONTHLY;BYSETPOS=-1,0,1"); };
+            expect_throws<ics_exception>() { recurrence.parse("BYMONTH=1"); };
+        }
+        test "weekdays" {
+            expect(weekday_rule.parse("mo").to_string()!!).should_be("MO");
+            expect(weekday_rule.parse("+3mo").to_string()!!).should_be("+3MO");
+            expect(weekday_rule.parse("-tu").to_string()!!).should_be("TU");
+            expect(weekday_rule.parse("-1MO").nth).should_be(0 - 1);
+            expect(weekday_rule.parse("-1MO").day).should_be(0);
+            expect(weekday_rule.parse("SU").nth).should_be(0);
+            expect(weekday_rule.parse("+2TH").to_string()!!).should_be("+2TH");
+            expect(weekday_rule.parse("TU(+1)").to_string()!!).should_be("+1TU");
+            expect_throws<ics_exception>() { weekday_rule.parse("erwer"); };
+            expect_throws<ics_exception>() { weekday_rule.parse("Saturday"); };
+            expect_throws<ics_exception>() { weekday_rule.parse("-100MO"); };
+            expect_throws<ics_exception>() { weekday_rule.parse("2MO\n"); };
+            expect_throws<ics_exception>() { weekday_rule.of(day_of_week.friday, 0); };
+        }
+        test "frequencies" {
+            expect(recurrence.freq_of("daily")).should_be(recurrence.daily);
+            expect(recurrence.parse("FREQ=weekly").to_string()!!).should_be("FREQ=WEEKLY");
+            expect_throws<ics_exception>() { recurrence.freq_of("bad test"); };
+            expect(recurrence.of(frequency.secondly).how_often() == frequency.secondly);
+            expect(recurrence.parse("FREQ=MINUTELY").how_often() == frequency.minutely);
+        }
+        test "a rule that can never occur is refused" {
+            expect_throws<ics_exception>() { recurrence.parse("FREQ=HOURLY;INTERVAL=4;BYHOUR=7,11,15,19").occurrences(at("19970902T090000")); };
+            expect_throws<ics_exception>() { recurrence.parse("FREQ=MINUTELY;INTERVAL=120;BYHOUR=10,12,14,16;COUNT=2").occurrences(at("19970902T090000"), 5); };
+        }
+    }
+}

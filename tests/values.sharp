@@ -1,0 +1,333 @@
+mod ics_tests_values;
+
+import ( std.testing, std.io, std.time, ics )
+
+/**
+ * ics value types (ics_time, durations, ics_period, utc_offsets, property): the rows of icalendar's test_unit.py,
+ * test_vDatetime.py, test_vPeriod.py, test_date_and_time.py and test_duration_overflow.py, one test per value type.
+ */
+
+/** true when parsing `text` as a DATE or DATE-TIME is refused */
+def bad_time(text: string) : bool {
+    try {
+        ics_time.parse(text);
+    } catch(e: ics_exception) {
+        return true;
+    } catch(e: date_time_exception) {
+        return true;
+    }
+    return false;
+}
+
+/** true when `text` is refused as a DURATION */
+def bad_duration(text: string) : bool {
+    try {
+        durations.parse(text);
+    } catch(e: ics_exception) {
+        return true;
+    }
+    return false;
+}
+
+/** the DURATION text of `days` days and `seconds` seconds (python's timedelta(days, seconds)) */
+def dur(days: _int64, seconds: _int64) : string {
+    return durations.to_ical(duration.of_seconds(days * 86400 + seconds));
+}
+
+/** a property with this raw value */
+def raw(name: string, value: string) : property {
+    return property.of_raw(name, value);
+}
+
+tests "ics.values" {
+    tests "times" {
+        test "a DATE is written and read (vDate)" {
+            expect(ics_time.of(date.of(2001, 1, 1)).to_ical()).should_be("20010101");
+            expect(ics_time.of(date.of(1899, 1, 1)).to_ical()).should_be("18990101");
+            expect(ics_time.parse("20010102").to_date() == date.of(2001, 1, 2));
+            expect(ics_time.parse("20010102").is_date());
+            expect(ics_time.parse("20010102").to_string()!!).should_be("2001-01-02");
+        }
+        test "a DATE of the wrong shape is refused (vDate)" {
+            expect(bad_time("200102"));
+            expect(bad_time("20010102T"));
+            expect(bad_time("2001 102"));
+            expect(bad_time("2001_102"));
+            expect(bad_time("+0010102"));
+            expect(bad_time("20250230"));
+        }
+        test "a DATE-TIME is written and read (vDatetime)" {
+            expect(ics_time.of(date_time.of(2001, 1, 1, 12, 30, 0)).to_ical()).should_be("20010101T123000");
+            expect(ics_time.parse("20000101T120000").date_time() == date_time.of(2000, 1, 1, 12, 0));
+            expect(ics_time.parse("20010101T000000").date_time() == date_time.of(2001, 1, 1, 0, 0));
+            expect(ics_time.parse("20000101T120000").is_floating());
+            expect(ics_time.of_utc(date_time.of(2001, 1, 1, 12, 30, 0)).to_ical()).should_be("20010101T123000Z");
+            expect(ics_time.of_utc(date_time.of(1899, 1, 1, 12, 30, 0)).to_ical()).should_be("18990101T123000Z");
+            expect(ics_time.parse("20010101T000000Z").is_utc());
+            expect(ics_time.parse("20010101T000000Z").to_ical()).should_be("20010101T000000Z");
+            expect(ics_time.parse("20010101T000000Z").to_string()!!).should_be("2001-01-01T00:00:00Z");
+        }
+        test "a DATE-TIME of the wrong shape is refused (vDatetime)" {
+            expect(bad_time("20010101T000000A"));
+            expect(bad_time("20010101-000000"));
+            expect(bad_time("200101011T00000"));
+            expect(bad_time("20010101T250000"));
+        }
+        test "the form with the zone in front of the value (form 3)" {
+            at := ics_time.parse("TZID=America/New_York:19980119T020000");
+            expect(at.date_time() == date_time.of(1998, 1, 19, 2, 0));
+            expect(at.zone()!!).should_be("America/New_York");
+        }
+        test "a TZID parameter gives a zoned value; a Z with a TZID is refused" {
+            at := ics_time.parse("20120213T100000", "Europe/Vienna");
+            expect(at.has_zone());
+            expect(at.to_string()!!).should_be("2012-02-13T10:00:00[Europe/Vienna]");
+            expect(at.to_ical()).should_be("20120213T100000");
+            expect_throws<ics_exception>() { ics_time.parse("20120213T100000Z", "Europe/Vienna"); };
+            expect(ics_time.parse("20120213T100000Z", "UTC").is_utc());
+            expect(ics_time.parse("20120213T100000", "UTC").is_utc());
+        }
+        test "a zoned value becomes the right moment at a daylight saving transition (test_transition)" {
+            denver := zone_sources.of("America/Denver")!!;
+            before := ics_time.parse("20120311T015959", "America/Denver").to_instant(denver);
+            expect(denver.offset_at(before).to_string()!!).should_be("-07:00");
+            after := ics_time.parse("20120311T030000", "America/Denver").to_instant(denver);
+            expect(denver.offset_at(after).to_string()!!).should_be("-06:00");
+            expect(ics_time.parse("20101010T000000", "Europe/Vienna").to_ical()).should_be("20101010T000000");
+        }
+        test "values from std.time" {
+            expect(ics_time.of(instant.of_epoch_second(0)).to_ical()).should_be("19700101T000000Z");
+            vienna := zoned_date_time.of(date_time.of(2012, 2, 13, 10, 0), zone_id.of("Europe/Vienna"));
+            expect(ics_time.of(vienna).to_string()!!).should_be("2012-02-13T10:00:00[Europe/Vienna]");
+            expect(ics_time.of(offset_date_time.of(date_time.of(2012, 8, 30, 22, 41), zone_offset.of_hours(2))).to_ical()).should_be("20120830T204100Z");
+        }
+        test "wall clock arithmetic and comparison" {
+            a := ics_time.parse("19970902T090000");
+            expect(a.plus(duration.of_hours(25)).to_ical()).should_be("19970903T100000");
+            expect(a.minus(duration.of_days(1)).to_ical()).should_be("19970901T090000");
+            expect(a < ics_time.parse("19970902T090001"));
+            expect(a == ics_time.parse("19970902T090000"));
+            expect(ics_time.parse("19970902").plus(duration.of_days(1)).is_date());
+            expect(ics_time.parse("19970902").plus(duration.of_hours(1)).is_floating());
+            expect(a.wall_seconds()).should_be(ics_time.of_wall_seconds(a.wall_seconds(), a).wall_seconds());
+        }
+        test "a TIME value (vTime)" {
+            expect(raw("X-SOMETIME", "123000").time_of_day() == time_of_day.of(12, 30));
+            expect(raw("X-SOMETIME", "TZID=America/New_York:083000").time_of_day() == time_of_day.of(8, 30));
+            expect_throws<ics_exception>() { raw("X", "12300").time_of_day(); };
+            expect_throws<ics_exception>() { raw("X", "123000GARBAGE").time_of_day(); };
+            expect_throws<ics_exception>() { raw("X", "12 000").time_of_day(); };
+            expect_throws<date_time_exception>() { raw("X", "263000").time_of_day(); };
+        }
+    }
+
+    tests "durations" {
+        test "a duration is written the way icalendar writes it (vDuration)" {
+            expect(dur(11, 0)).should_be("P11D");
+            expect(dur(0 - 14, 0)).should_be("-P14D");
+            expect(dur(1, 7384)).should_be("P1DT2H3M4S");
+            expect(dur(1, 7380)).should_be("P1DT2H3M");
+            expect(dur(1, 7200)).should_be("P1DT2H");
+            expect(dur(0, 7200)).should_be("PT2H");
+            expect(dur(0, 7384)).should_be("PT2H3M4S");
+            expect(dur(0, 184)).should_be("PT3M4S");
+            expect(dur(0, 22)).should_be("PT22S");
+            expect(dur(0, 3622)).should_be("PT1H0M22S");
+            expect(dur(1, 5 * 3600)).should_be("P1DT5H");
+            expect(dur(0, 0 - 5 * 3600)).should_be("-PT5H");
+            expect(dur(0 - 1, 0 - 5 * 3600)).should_be("-P1DT5H");
+            expect(dur(0, 0)).should_be("P0D");
+            expect(durations.to_ical(duration.of_days(49))).should_be("P49D");
+        }
+        test "a duration is read (vDuration)" {
+            expect(durations.parse("PT1H0M22S") == duration.of_seconds(3622));
+            expect(durations.parse("-P14D") == duration.of_days(0 - 14));
+            expect(durations.parse("P15DT5H0M20S") == duration.of_seconds(15 * 86400 + 18020));
+            expect(durations.parse("P7W") == duration.of_days(49));
+            expect(durations.parse("+PT30M") == duration.of_minutes(30));
+            expect(durations.parse("P1DT5H") == duration.of_hours(29));
+        }
+        test "texts that are no duration are refused" {
+            expect(bad_duration("kox"));
+            expect(bad_duration("P1X"));
+            expect(bad_duration("P1D\n"));
+            expect(bad_duration("PT"));
+            expect(bad_duration("P"));
+            expect(bad_duration("P1H"));
+            expect(bad_duration("PT1D"));
+            expect(bad_duration("P1D1D"));
+            expect(bad_duration("P999999999999999999W"));
+            expect(bad_duration("P1000000000000000000000D"));
+            expect(bad_duration("PT999999999999999999999H"));
+        }
+    }
+
+    tests "periods" {
+        test "a period of two moments or of a start and a duration (vPeriod)" {
+            expect(new ics_period(ics_time.parse("20000101T000000"), ics_time.parse("20000102T000000")).to_ical()).should_be("20000101T000000/20000102T000000");
+            expect(new ics_period(ics_time.parse("20000101T000000"), duration.of_days(31)).to_ical()).should_be("20000101T000000/P31D");
+            p := ics_period.parse("20000101T000000/20000102T000000");
+            expect(p.start.to_ical()).should_be("20000101T000000");
+            expect(p.end().to_ical()).should_be("20000102T000000");
+            expect(!p.by_duration);
+            q := ics_period.parse("20000101T000000/P31D");
+            expect(q.by_duration);
+            expect(q.length() == duration.of_days(31));
+            expect(q.end().to_ical()).should_be("20000201T000000");
+            expect(ics_period.parse("20000101T000000Z/20000102T000000Z").to_ical()).should_be("20000101T000000Z/20000102T000000Z");
+            expect(ics_period.parse("19970101T180000Z/PT5H30M").end().to_string()!!).should_be("1997-01-01T23:30:00Z");
+        }
+        test "a period written with dates is read as midnight" {
+            expect(ics_period.parse("19970101/19970102").to_ical()).should_be("19970101T000000/19970102T000000");
+        }
+        test "a period with a zone" {
+            p := ics_period.parse("20231213T120000/20231213T150000", "America/Vancouver");
+            expect(p.start.zone()!!).should_be("America/Vancouver");
+            expect(p.end().zone()!!).should_be("America/Vancouver");
+            expect(property.of_period("RDATE", p).to_line()).should_be("RDATE;TZID=America/Vancouver;VALUE=PERIOD:20231213T120000/20231213T150000");
+        }
+        test "periods that are refused" {
+            expect_throws<ics_exception>() { ics_period.parse("20000101T000000/Psd31D"); };
+            expect_throws<ics_exception>() { ics_period.parse("20000101T000000"); };
+            expect_throws<ics_exception>() { new ics_period(ics_time.parse("20000102T000000"), ics_time.parse("20000101T000000")); };
+            expect_throws<ics_exception>() { new ics_period(ics_time.parse("20000102T000000"), duration.of_days(0 - 1)); };
+            expect_throws<ics_exception>() { new ics_period(ics_time.parse("20000101T000000"), ics_time.parse("20000101T000000")); };
+            expect_throws<ics_exception>() { new ics_period(ics_time.parse("20000101T000000"), duration.zero); };
+        }
+        test "overlapping periods" {
+            a := ics_period.parse("20000101T000000/20000103T000000");
+            b := ics_period.parse("20000102T000000/20000104T000000");
+            c := ics_period.parse("20000103T000000/20000104T000000");
+            expect(a.overlaps(b));
+            expect(b.overlaps(a));
+            expect(!a.overlaps(c));
+        }
+    }
+
+    tests "offsets" {
+        test "a UTC offset is written (vUTCOffset)" {
+            expect(utc_offsets.to_ical(zone_offset.of_hours(2))).should_be("+0200");
+            expect(utc_offsets.to_ical(zone_offset.of_hours(0 - 5))).should_be("-0500");
+            expect(utc_offsets.to_ical(zone_offset.utc)).should_be("+0000");
+            expect(utc_offsets.to_ical(zone_offset.of_total_seconds(0 - 1800))).should_be("-0030");
+            expect(utc_offsets.to_ical(zone_offset.of_total_seconds(2 * 3600 - 1800))).should_be("+0130");
+            expect(utc_offsets.to_ical(zone_offset.of_hours_minutes(1, 30))).should_be("+0130");
+            expect(utc_offsets.to_ical(zone_offset.of_total_seconds(3600 + 1800 + 7))).should_be("+013007");
+        }
+        test "a UTC offset is read (vUTCOffset)" {
+            expect(utc_offsets.parse("0000").total_seconds()).should_be(0);
+            expect(utc_offsets.parse("-0030").total_seconds()).should_be(0 - 1800);
+            expect(utc_offsets.parse("+0200").total_seconds()).should_be(7200);
+            expect(utc_offsets.parse("+023040").total_seconds()).should_be(9040);
+            expect(utc_offsets.to_ical(utc_offsets.parse("+0230"))).should_be("+0230");
+            expect(utc_offsets.parse("+002946").total_seconds()).should_be(29 * 60 + 46);
+            expect_throws<ics_exception>() { utc_offsets.parse("+323k"); };
+            expect_throws<ics_exception>() { utc_offsets.parse("+2400"); };
+            expect_throws<ics_exception>() { utc_offsets.parse("0:00:00"); };
+        }
+    }
+
+    tests "properties" {
+        test "numbers (vFloat, vInt)" {
+            expect(property.of_number("X", 1.0).value()).should_be("1.0");
+            expect(property.of_number("X", 42).value()).should_be("42.0");
+            expect(property.of_number("X", 1.2).value()).should_be("1.2");
+            expect(raw("X", "42").number()).should_be(42.0);
+            expect(raw("X", "1.5e3").number()).should_be(1500);
+            expect_throws<ics_exception>() { raw("X", "1s3").number(); };
+            expect(property.of_whole("PRIORITY", 42).value()).should_be("42");
+            expect(raw("X", "13").whole()).should_be(13);
+            expect_throws<ics_exception>() { raw("X", "1s3").whole(); };
+            expect_throws<ics_exception>() { raw("X", "1.5").whole(); };
+        }
+        test "booleans (vBoolean)" {
+            expect(raw("X", "TRUE").truth());
+            expect(raw("X", "true").truth());
+            expect(!raw("X", "FALSE").truth());
+            expect(property.of_truth("X", true).value()).should_be("TRUE");
+            expect(property.of_truth("X", false).value()).should_be("FALSE");
+            expect_throws<ics_exception>() { raw("X", "yes").truth(); };
+        }
+        test "texts (vText)" {
+            expect(property.of_text("SUMMARY", "Simple text").value()).should_be("Simple text");
+            expect(property.of_text("SUMMARY", "Text ; with escaped, chars").value()).should_be("Text \\; with escaped\\, chars");
+            expect(property.of_text("SUMMARY", "Text with escaped\\N chars").value()).should_be("Text with escaped\\n chars");
+            expect(property.of_text("SUMMARY", "international chars äöü").to_line()).should_be("SUMMARY:international chars äöü");
+            expect(property.parse("SUMMARY:Text \\; with escaped\\, chars").text()).should_be("Text ; with escaped, chars");
+            expect(property.parse("SUMMARY:A string with\\; some\\\\ characters in\\it").text()).should_be("A string with; some\\ characters in\\it");
+        }
+        test "lists of texts (vCategory)" {
+            cats := new list<string>();
+            cats.add("cat 1");
+            cats.add("cat 2");
+            cats.add("cat 3");
+            p := property.of_texts("CATEGORIES", cats);
+            expect(p.value()).should_be("cat 1,cat 2,cat 3");
+            expect(p.texts().size()).should_be(3);
+            expect(p.texts().at(2)).should_be("cat 3");
+            expect(raw("CATEGORIES", "APPOINTMENT,EDUCATION").texts().at(1)).should_be("EDUCATION");
+            expect(raw("CATEGORIES", "Meeting\\, John,Work\\, Sarah,Project").texts().at(0)).should_be("Meeting, John");
+            with_comma := new list<string>();
+            with_comma.add("some, resources");
+            expect(property.of_texts("RESOURCES", with_comma).value()).should_be("some\\, resources");
+        }
+        test "lists of dates (vDDDLists)" {
+            one := raw("EXDATE", "19960402T010000Z").times();
+            expect(one.size()).should_be(1);
+            expect(one.at(0).to_string()!!).should_be("1996-04-02T01:00:00Z");
+            three := raw("EXDATE", "19960402T010000Z,19960403T010000Z,19960404T010000Z").times();
+            expect(three.size()).should_be(3);
+            expect(three.at(2).to_string()!!).should_be("1996-04-04T01:00:00Z");
+            expect(property.of_times("RDATE", new list<ics_time>()).value()).should_be("");
+            dates := new list<ics_time>();
+            dates.add(ics_time.parse("20000101T000000"));
+            expect(property.of_times("RDATE", dates).value()).should_be("20000101T000000");
+            dates.add(ics_time.parse("20001111T000000"));
+            expect(property.of_times("RDATE", dates).value()).should_be("20000101T000000,20001111T000000");
+            zoned := new list<ics_time>();
+            zoned.add(ics_time.of_zone(date_time.of(2000, 1, 1, 0, 0), "Europe/Vienna"));
+            expect(property.of_times("EXDATE", zoned).to_line()).should_be("EXDATE;TZID=Europe/Vienna:20000101T000000");
+            days := new list<ics_time>();
+            days.add(ics_time.of(date.of(2000, 1, 1)));
+            expect(property.of_times("EXDATE", days).to_line()).should_be("EXDATE;VALUE=DATE:20000101");
+        }
+        test "a DATE-TIME property carries its zone as a parameter and a date as VALUE=DATE" {
+            expect(property.of_time("DTSTART", ics_time.of_zone(date_time.of(2010, 10, 10, 10, 0), "Europe/Vienna")).to_line()).should_be("DTSTART;TZID=Europe/Vienna:20101010T100000");
+            expect(property.of_time("CREATED", ics_time.of_utc(date_time.of(2010, 10, 10, 12, 0))).to_line()).should_be("CREATED:20101010T120000Z");
+            expect(property.of_time("DTSTART", ics_time.of(date.of(2012, 8, 14))).to_line()).should_be("DTSTART;VALUE=DATE:20120814");
+            read := property.parse("DTSTART;TZID=America/Denver:20120404T073000").time();
+            expect(read.zone()!!).should_be("America/Denver");
+            expect(property.parse("DTSTART:20120404T073000").time().is_floating());
+        }
+        test "a period property, a duration property, an offset property, a rule property" {
+            expect(property.of_duration("TRIGGER", duration.of_minutes(0 - 15)).to_line()).should_be("TRIGGER:-PT15M");
+            expect(property.parse("DURATION:PT1H30M").span() == duration.of_minutes(90));
+            expect(property.parse("TZOFFSETFROM:+0200").offset().total_seconds()).should_be(7200);
+            expect(property.of_offset("TZOFFSETTO", zone_offset.of_hours(1)).value()).should_be("+0100");
+            r := recurrence.of(frequency.daily).times(3);
+            p := property.of_rule("RRULE", r);
+            expect(p.value()).should_be("FREQ=DAILY;COUNT=3");
+            r.times(4);
+            expect(p.value()).should_be("FREQ=DAILY;COUNT=4");
+            expect(property.parse("RRULE:FREQ=WEEKLY;BYDAY=TU").rule().byday.size()).should_be(1);
+            fb := property.parse("FREEBUSY:19970308T160000Z/PT3H,19970308T200000Z/PT1H,19970308T230000Z/19970309T000000Z").periods();
+            expect(fb.size()).should_be(3);
+            expect(fb.at(0).length() == duration.of_hours(3));
+            expect(fb.at(2).end().to_ical()).should_be("19970309T000000Z");
+        }
+        test "GEO (vGeo)" {
+            g := property.parse("GEO:37.386013;-122.082932").geo();
+            expect(g[0]).should_be(37.386013);
+            expect(g[1]).should_be(0 - 122.082932);
+            expect_throws<ics_exception>() { raw("GEO", "1s3;1s3").geo(); };
+            expect_throws<ics_exception>() { raw("GEO", "nan;0.0").geo(); };
+        }
+        test "a property is written as a folded content line" {
+            p := property.of_text("DESCRIPTION", io_strings.repeat("word ", 30));
+            folded := p.to_ical();
+            expect(io_strings.contains(folded, "\r\n "));
+            expect(content_line.unfold(folded).at(0)).should_be(p.to_line());
+            expect(p.copy().same_as(p));
+        }
+    }
+}
