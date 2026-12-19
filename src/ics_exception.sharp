@@ -15,14 +15,14 @@ import ( std.data )
  */
 class ics_exception base parse_exception {
     /** the content line the error is about, from 1, or -1 */
-    line : _int64 = 0 - 1;
+    line : long = 0 - 1;
 
     /** an error that is not about a line of a text */
     public ics_exception(message: string) -> base(message) {
     }
 
     /** an error at a content line; the message should already name it */
-    public ics_exception(message: string, line: _int64) -> base(message) {
+    public ics_exception(message: string, line: long) -> base(message) {
         self->line = line;
     }
 }

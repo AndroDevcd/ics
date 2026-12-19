@@ -11,7 +11,7 @@ interface occurrence_source {
 /** the moments of a list, sorted, one by one */
 class list_source : occurrence_source {
     private items : list<ics_time> = new list<ics_time>();
-    private at : _int64 = 0;
+    private at : long = 0;
 
     list_source(moments: list<ics_time>) {
         foreach(m in moments) { items.add(m); }
@@ -160,7 +160,7 @@ class recurrence_set {
     }
 
     /** the first `limit` occurrences (fewer when the set ends) */
-    def first(limit: _int64) : list<ics_time> {
+    def first(limit: long) : list<ics_time> {
         result := new list<ics_time>();
         it : occurrence_source = occurrences();
         while(result.size() < limit) {
@@ -174,7 +174,7 @@ class recurrence_set {
     }
 
     /** every occurrence of a set that ends; throws ics_exception when there are more than `limit` */
-    def all(limit: _int64) : list<ics_time> {
+    def all(limit: long) : list<ics_time> {
         result := first(limit + 1);
         if(result.size() > limit) {
             throw new ics_exception("ics: the recurrence set has more than " + io_strings.int_to_string(limit) + " occurrences");
@@ -183,7 +183,7 @@ class recurrence_set {
     }
 
     /** how many occurrences there are in all (a set that never ends throws after a million) */
-    def count() : _int64 {
+    def count() : long {
         return all(1000000).size();
     }
 
@@ -224,7 +224,7 @@ class recurrence_set {
     }
 
     /** up to `limit` occurrences after `at` (or from it, when `inclusive`) */
-    def after(at: ics_time, inclusive: bool, limit: _int64) : list<ics_time> {
+    def after(at: ics_time, inclusive: bool, limit: long) : list<ics_time> {
         result := new list<ics_time>();
         it : occurrence_source = occurrences();
         while(result.size() < limit) {
@@ -369,8 +369,8 @@ class set_iterator : occurrence_source {
 
     override def next() : ics_time? {
         while(true) {
-            best : _int64 = 0 - 1;
-            for(i : _int64 = 0; i < heads.size(); i++) {
+            best : long = 0 - 1;
+            for(i : long = 0; i < heads.size(); i++) {
                 head : ics_time? = heads.at(i);
                 if(head == null) {
                     continue;
@@ -389,7 +389,7 @@ class set_iterator : occurrence_source {
             }
             last = value;
             excluded : bool = false;
-            for(j : _int64 = 0; j < taken_heads.size(); j++) {
+            for(j : long = 0; j < taken_heads.size(); j++) {
                 while(taken_heads.at(j) != null && taken_heads.at(j)!! < value) {
                     taken_heads.put(j, taken.at(j).next());
                 }

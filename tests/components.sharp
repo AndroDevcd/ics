@@ -49,7 +49,7 @@ def round_trip(name: string) : string {
         if(first.size() != again.size()) {
             return name + ": " + first.size() + " calendars became " + again.size();
         }
-        for(i : _int64 = 0; i < first.size(); i++) {
+        for(i : long = 0; i < first.size(); i++) {
             if(!first.at(i).same_as(again.at(i))) {
                 return name + ": the calendar changed on the way through the text";
             }
@@ -109,7 +109,7 @@ tests "ics.components" {
             expect(cal.events().size()).should_be(1);
         }
         test "deeply nested components do not exhaust the stack (test_walk_handles_deeply_nested_components)" {
-            depth : _int64 = 1500;
+            depth : long = 1500;
             text := "BEGIN:VCALENDAR\r\n" + io_strings.repeat("BEGIN:X-DEEP\r\n", depth) + io_strings.repeat("END:X-DEEP\r\n", depth) + "END:VCALENDAR\r\n";
             cal := ics.parse(text);
             walked := cal.walk();

@@ -28,19 +28,19 @@ import ( std.io, std.time )
  */
 class ics_time {
     /** the shape of a DATE value: a whole day */
-    static const date_only : _int64 = 0;
+    static const date_only : long = 0;
     /** the shape of a DATE-TIME without zone and without Z */
-    static const floating : _int64 = 1;
+    static const floating : long = 1;
     /** the shape of a DATE-TIME ending in Z */
-    static const utc : _int64 = 2;
+    static const utc : long = 2;
     /** the shape of a DATE-TIME with a TZID parameter */
-    static const zoned : _int64 = 3;
+    static const zoned : long = 3;
 
-    private shape : _int64 = 1;
+    private shape : long = 1;
     private wall : date_time = date.epoch.at_start_of_day();
     private tzid : string = "";
 
-    private ics_time(shape: _int64, wall: date_time, tzid: string) {
+    private ics_time(shape: long, wall: date_time, tzid: string) {
         self->shape = shape;
         self->wall = wall;
         self->tzid = tzid;
@@ -106,15 +106,15 @@ class ics_time {
      */
     static def parse(text: string, zone: string?) : ics_time {
         value : string = text;
-        colon : _int64 = io_strings.last_index_of(value, ':');
+        colon : long = io_strings.last_index_of(value, ':');
         if(colon >= 0 && value.starts_with("TZID=")) {
             if(zone == null) {
                 zone = value.substring(5, colon);
             }
             value = value.substring(colon + 1, value.size());
         }
-        d : _int8[] = value.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = value.data!!;
+        n : long = sizeof(d);
         if(n == 8 && all_digits(d, 0, 8)) {
             if(zone != null && zone!! != "") {
                 // a DATE has no time of day to put in a zone: the zone is dropped, as icalendar does
@@ -141,8 +141,8 @@ class ics_time {
 
     /** true when `text` has the shape of a DATE or DATE-TIME (no check of the ranges) */
     static def looks_like(text: string) : bool {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         if(n == 8) {
             return all_digits(d, 0, 8);
         }
@@ -152,8 +152,8 @@ class ics_time {
         return false;
     }
 
-    private static def all_digits(d: _int8[], from: _int64, to: _int64) : bool {
-        for(i : _int64 = from; i < to; i++) {
+    private static def all_digits(d: char[], from: long, to: long) : bool {
+        for(i : long = from; i < to; i++) {
             if(d[i] < '0' || d[i] > '9') {
                 return false;
             }
@@ -161,9 +161,9 @@ class ics_time {
         return true;
     }
 
-    private static def digits(d: _int8[], from: _int64, to: _int64) : _int64 {
-        value : _int64 = 0;
-        for(i : _int64 = from; i < to; i++) {
+    private static def digits(d: char[], from: long, to: long) : long {
+        value : long = 0;
+        for(i : long = from; i < to; i++) {
             value = value * 10 + (d[i] - '0');
         }
         return value;
@@ -189,9 +189,9 @@ class ics_time {
     }
 
     /** `value` with at least `width` digits */
-    static def put_padded(buf: char_buffer, value: _int64, width: _int64) {
+    static def put_padded(buf: char_buffer, value: long, width: long) {
         text : string = io_strings.int_to_string(value);
-        for(i : _int64 = text.size(); i < width; i++) {
+        for(i : long = text.size(); i < width; i++) {
             buf.append_char('0');
         }
         buf.append(text);
@@ -223,7 +223,7 @@ class ics_time {
     /** true for a DATE-TIME with a TZID */
     def has_zone() : bool { return shape == zoned; }
     /** the shape: date_only, floating, utc or zoned */
-    def kind() : _int64 { return shape; }
+    def kind() : long { return shape; }
 
     /** the TZID, or null when the value has none */
     def zone() : string? {
@@ -252,12 +252,12 @@ class ics_time {
     }
 
     /** the wall clock as one number: epoch day * 86400 + the second of the day (what a recurrence computes with) */
-    def wall_seconds() : _int64 {
+    def wall_seconds() : long {
         return wall.to_epoch_second(zone_offset.utc);
     }
 
     /** the value with the shape and zone of `like` at the wall clock `seconds` (see wall_seconds) */
-    static def of_wall_seconds(seconds: _int64, like: ics_time) : ics_time {
+    static def of_wall_seconds(seconds: long, like: ics_time) : ics_time {
         return new ics_time(like.shape, date_time.of_epoch_second(seconds, 0, zone_offset.utc), like.tzid);
     }
 
@@ -308,7 +308,7 @@ class ics_time {
     // ------------------------------------------------------------------ comparing
 
     /** -1, 0, 1 by the wall clock */
-    def compare_to(other: ics_time) : _int64 {
+    def compare_to(other: ics_time) : long {
         return wall.compare_to(other.wall);
     }
 
@@ -324,7 +324,7 @@ class ics_time {
         return shape == other.shape && tzid == other.tzid && wall == other.wall;
     }
 
-    override def hash_code() : _int64 {
+    override def hash_code() : long {
         return wall.hash_code();
     }
 }

@@ -16,9 +16,9 @@ import ( std.io, std.time )
 class durations {
     /** the duration of a DURATION text. Throws ics_exception for any other text (also "P1D" followed by a line end). */
     static def parse(text: string) : duration {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
-        i : _int64 = 0;
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
+        i : long = 0;
         negative : bool = false;
         if(i < n && (d[i] == '-' || d[i] == '+')) {
             negative = d[i] == '-';
@@ -28,11 +28,11 @@ class durations {
             throw invalid(text);
         }
         i++;
-        total : decimal = 0;
+        total : double = 0;
         in_time : bool = false;
         // the units must come in this order, each at most once
-        stage : _int64 = 0;                 // 0 start, 1 W, 2 D, 3 T, 4 H, 5 M, 6 S
-        parts : _int64 = 0;
+        stage : long = 0;                 // 0 start, 1 W, 2 D, 3 T, 4 H, 5 M, 6 S
+        parts : long = 0;
         while(i < n) {
             if(d[i] == 'T') {
                 if(in_time || stage > 2) { throw invalid(text); }
@@ -41,8 +41,8 @@ class durations {
                 i++;
                 continue;
             }
-            digits : _int64 = 0;
-            value : decimal = 0;
+            digits : long = 0;
+            value : double = 0;
             while(i < n && d[i] >= '0' && d[i] <= '9') {
                 value = value * 10 + (d[i] - '0');
                 digits++;
@@ -54,7 +54,7 @@ class durations {
             if(digits > 15) {
                 throw new ics_exception("ics: impractical iCalendar duration: \"" + text + "\"");
             }
-            unit : _int64 = d[i];
+            unit : long = d[i];
             i++;
             if(unit == 'W' && !in_time && stage < 1) { total += value * 7 * 86400; stage = 1; }
             else if(unit == 'D' && !in_time && stage < 2) { total += value * 86400; stage = 2; }
@@ -82,8 +82,8 @@ class durations {
 
     /** true when `text` has the shape of a DURATION */
     static def looks_like(text: string) : bool {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         if(n >= 2 && (d[0] == '-' || d[0] == '+')) {
             return d[1] == 'P';
         }
@@ -97,7 +97,7 @@ class durations {
      */
     static def to_ical(value: duration) : string {
         buf := new char_buffer(24);
-        total : _int64 = value.seconds();
+        total : long = value.seconds();
         if(value.nanos() > 0 && total < 0) {
             total += 1;          // -0.5 s is stored as -1 s + 0.5 s: towards zero
         }
@@ -105,15 +105,15 @@ class durations {
             buf.append_char('-');
             total = 0 - total;
         }
-        days : _int64 = total / 86400;
-        rest : _int64 = total % 86400;
+        days : long = total / 86400;
+        rest : long = total % 86400;
         buf.append_char('P');
         time := new char_buffer(16);
         if(rest > 0) {
             time.append_char('T');
-            hours : _int64 = rest / 3600;
-            minutes : _int64 = (rest % 3600) / 60;
-            seconds : _int64 = rest % 60;
+            hours : long = rest / 3600;
+            minutes : long = (rest % 3600) / 60;
+            seconds : long = rest % 60;
             if(hours > 0) {
                 time.append_int(hours).append_char('H');
             }
@@ -183,7 +183,7 @@ class ics_period {
 
     /** reads `start/end` or `start/duration`; a TZID parameter of the property is `zone` (null for none) */
     static def parse(text: string, zone: string?) : ics_period {
-        slash : _int64 = io_strings.index_of(text, '/');
+        slash : long = io_strings.index_of(text, '/');
         if(slash < 0) {
             throw new ics_exception("ics: expected period format, got: \"" + text + "\"");
         }
@@ -239,26 +239,26 @@ class ics_period {
 class utc_offsets {
     /** reads `[+-]HHMM[SS]`; the sign may be left out. Throws ics_exception for anything else or hours above 23. */
     static def parse(text: string) : zone_offset {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
-        i : _int64 = 0;
-        sign : _int64 = 1;
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
+        i : long = 0;
+        sign : long = 1;
         if(i < n && (d[i] == '+' || d[i] == '-')) {
             if(d[i] == '-') { sign = 0 - 1; }
             i++;
         }
-        rest : _int64 = n - i;
+        rest : long = n - i;
         if(!(rest == 4 || rest == 6)) {
             throw new ics_exception("ics: expected utc offset format, got: \"" + text + "\"");
         }
-        for(k : _int64 = i; k < n; k++) {
+        for(k : long = i; k < n; k++) {
             if(d[k] < '0' || d[k] > '9') {
                 throw new ics_exception("ics: expected utc offset format, got: \"" + text + "\"");
             }
         }
-        hours : _int64 = (d[i] - '0') * 10 + (d[i + 1] - '0');
-        minutes : _int64 = (d[i + 2] - '0') * 10 + (d[i + 3] - '0');
-        seconds : _int64 = 0;
+        hours : long = (d[i] - '0') * 10 + (d[i + 1] - '0');
+        minutes : long = (d[i + 2] - '0') * 10 + (d[i + 3] - '0');
+        seconds : long = 0;
         if(rest == 6) {
             seconds = (d[i + 4] - '0') * 10 + (d[i + 5] - '0');
         }
@@ -270,7 +270,7 @@ class utc_offsets {
 
     /** `+HHMM`, with `SS` when the seconds are not zero; UTC is `+0000` */
     static def to_ical(offset: zone_offset) : string {
-        total : _int64 = offset.total_seconds();
+        total : long = offset.total_seconds();
         buf := new char_buffer(8);
         if(total < 0) {
             buf.append_char('-');

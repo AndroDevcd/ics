@@ -46,19 +46,19 @@ class scheduled base ics_component {
     def access() : string { return property("CLASS") ?: ""; }
     def access(text: string) : self { return set_raw("CLASS", io_strings.to_upper(text)); }
     /** PRIORITY 0 .. 9 (0 when not there) */
-    def priority() : _int64 {
+    def priority() : long {
         found : property? = find("PRIORITY");
         if(found == null) { return 0; }
         return found!!.whole();
     }
-    def priority(value: _int64) : self { return put(property.of_whole("PRIORITY", value)); }
+    def priority(value: long) : self { return put(property.of_whole("PRIORITY", value)); }
     /** SEQUENCE (0 when not there) */
-    def sequence() : _int64 {
+    def sequence() : long {
         found : property? = find("SEQUENCE");
         if(found == null) { return 0; }
         return found!!.whole();
     }
-    def sequence(value: _int64) : self { return put(property.of_whole("SEQUENCE", value)); }
+    def sequence(value: long) : self { return put(property.of_whole("SEQUENCE", value)); }
 
     /** the CATEGORIES, every value of every CATEGORIES property */
     def categories() : list<string> {
@@ -265,7 +265,7 @@ class scheduled base ics_component {
     }
 
     /** the first `limit` occurrences */
-    def occurrences(limit: _int64) : list<ics_time> {
+    def occurrences(limit: long) : list<ics_time> {
         return recurrence_set().first(limit);
     }
 
@@ -430,12 +430,12 @@ class todo base scheduled {
         return put(property.of_whole("PERCENT-COMPLETE", 100));
     }
     /** PERCENT-COMPLETE, 0 when not there */
-    def percent_complete() : _int64 {
+    def percent_complete() : long {
         found : property? = find("PERCENT-COMPLETE");
         if(found == null) { return 0; }
         return found!!.whole();
     }
-    def percent_complete(value: _int64) : self { return put(property.of_whole("PERCENT-COMPLETE", value)); }
+    def percent_complete(value: long) : self { return put(property.of_whole("PERCENT-COMPLETE", value)); }
 }
 
 /**
@@ -488,7 +488,7 @@ class free_busy base ics_component {
     }
 
     /** the FBTYPE of the FREEBUSY property at `index` (BUSY when it has none) */
-    def kind_of(index: _int64) : string {
+    def kind_of(index: long) : string {
         found : property = all("FREEBUSY").at(index);
         return io_strings.to_upper(found.params.value("FBTYPE") ?: "BUSY");
     }
@@ -614,7 +614,7 @@ class alarm base ics_component {
     }
 
     /** REPEAT: how many times more the alarm repeats (0 when not there) */
-    def repeat() : _int64 {
+    def repeat() : long {
         found : property? = find("REPEAT");
         if(found == null) { return 0; }
         return found!!.whole();
@@ -626,7 +626,7 @@ class alarm base ics_component {
         return found!!.span();
     }
     /** repeats the alarm `times` more times, `every` apart. Returns this alarm. */
-    def repeats(times: _int64, every: duration) : self {
+    def repeats(times: long, every: duration) : self {
         put(property.of_whole("REPEAT", times));
         return put(property.of_duration("DURATION", every));
     }
@@ -743,10 +743,10 @@ class observance base ics_component {
  */
 class custom_zone : zone_source {
     private source : timezone;
-    private moments : list<_int64> = new list<_int64>();        // epoch seconds of the changes, sorted
-    private offsets : list<_int64> = new list<_int64>();        // the offset (seconds) from each change on
-    private initial : _int64 = 0;
-    private horizon : _int64 = 0;                               // the last year expanded
+    private moments : list<long> = new list<long>();        // epoch seconds of the changes, sorted
+    private offsets : list<long> = new list<long>();        // the offset (seconds) from each change on
+    private initial : long = 0;
+    private horizon : long = 0;                               // the last year expanded
     private have_initial : bool = false;
 
     custom_zone(source: timezone) {
@@ -757,25 +757,25 @@ class custom_zone : zone_source {
     override def id() : string { return source.tzid(); }
 
     /** expands the observances up to the end of `year` */
-    private def ensure(year: _int64) {
+    private def ensure(year: long) {
         if(year <= horizon) {
             return;
         }
-        target : _int64 = year;
+        target : long = year;
         if(target < 2037) { target = 2037; }
         moments.clear();
         offsets.clear();
         have_initial = false;
-        earliest : _int64 = 0;
+        earliest : long = 0;
         end_wall : ics_time = ics_time.of(date_time.of(target, 12, 31, 23, 59, 59));
         foreach(o in source.observances()) {
             if(!o.has("DTSTART") || !o.has("TZOFFSETFROM") || !o.has("TZOFFSETTO")) {
                 continue;
             }
-            from_seconds : _int64 = o.offset_from().total_seconds();
-            to_seconds : _int64 = o.offset_to().total_seconds();
+            from_seconds : long = o.offset_from().total_seconds();
+            to_seconds : long = o.offset_to().total_seconds();
             first : ics_time = o.starts();
-            first_utc : _int64 = first.wall_seconds() - from_seconds;
+            first_utc : long = first.wall_seconds() - from_seconds;
             if(!have_initial || first_utc < earliest) {
                 earliest = first_utc;
                 initial = from_seconds;
@@ -799,12 +799,12 @@ class custom_zone : zone_source {
             }
         }
         // sort the two lists together
-        n : _int64 = moments.size();
-        for(i : _int64 = 1; i < n; i++) {
-            j : _int64 = i;
+        n : long = moments.size();
+        for(i : long = 1; i < n; i++) {
+            j : long = i;
             while(j > 0 && moments.at(j - 1) > moments.at(j)) {
-                tm : _int64 = moments.at(j - 1); moments.put(j - 1, moments.at(j)); moments.put(j, tm);
-                to : _int64 = offsets.at(j - 1); offsets.put(j - 1, offsets.at(j)); offsets.put(j, to);
+                tm : long = moments.at(j - 1); moments.put(j - 1, moments.at(j)); moments.put(j, tm);
+                to : long = offsets.at(j - 1); offsets.put(j - 1, offsets.at(j)); offsets.put(j, to);
                 j--;
             }
         }
@@ -812,10 +812,10 @@ class custom_zone : zone_source {
     }
 
     /** the offset in seconds at the epoch second `s` */
-    private def offset_seconds_at(s: _int64) : _int64 {
+    private def offset_seconds_at(s: long) : long {
         ensure(date.of_epoch_day(floor_div(s, 86400)).year() + 1);
-        found : _int64 = initial;
-        for(i : _int64 = 0; i < moments.size(); i++) {
+        found : long = initial;
+        for(i : long = 0; i < moments.size(); i++) {
             if(moments.at(i) <= s) {
                 found = offsets.at(i);
             } else {
@@ -825,8 +825,8 @@ class custom_zone : zone_source {
         return found;
     }
 
-    private static def floor_div(a: _int64, b: _int64) : _int64 {
-        q : _int64 = a / b;
+    private static def floor_div(a: long, b: long) : long {
+        q : long = a / b;
         if(a % b != 0 && ((a < 0) != (b < 0))) {
             q = q - 1;
         }
@@ -834,29 +834,29 @@ class custom_zone : zone_source {
     }
 
     override def offset_at(at: instant) : zone_offset {
-        return zone_offset.of_total_seconds(offset_seconds_at(at.epoch_second() as _int64));
+        return zone_offset.of_total_seconds(offset_seconds_at(at.epoch_second()));
     }
 
     override def to_instant(wall: date_time) : instant {
-        wall_total : _int64 = wall.to_epoch_second(zone_offset.utc);
+        wall_total : long = wall.to_epoch_second(zone_offset.utc);
         ensure(wall.year() + 1);
         // the offsets that could apply, the larger (earlier moment) first
-        candidates := new list<_int64>();
+        candidates := new list<long>();
         candidates.add(initial);
         foreach(o in offsets) {
             if(!candidates.contains(o)) { candidates.add(o); }
         }
-        candidates.sort({ a: _int64, b: _int64 -> return b - a; });
+        candidates.sort({ a: long, b: long -> return b - a; });
         foreach(o in candidates) {
             if(offset_seconds_at(wall_total - o) == o) {
                 return instant.of_epoch_second(wall_total - o);
             }
         }
         // a gap: the time does not exist; it moves forward by the gap, so the moment is the wall time read in the offset before
-        before : _int64 = offset_seconds_at(wall_total - initial - 86400);
-        for(i : _int64 = 0; i < moments.size(); i++) {
-            at : _int64 = moments.at(i);
-            prior : _int64 = initial;
+        before : long = offset_seconds_at(wall_total - initial - 86400);
+        for(i : long = 0; i < moments.size(); i++) {
+            at : long = moments.at(i);
+            prior : long = initial;
             if(i > 0) { prior = offsets.at(i - 1); }
             if(wall_total >= at + prior && wall_total < at + offsets.at(i)) {
                 return instant.of_epoch_second(wall_total - prior);
@@ -866,8 +866,8 @@ class custom_zone : zone_source {
     }
 
     /** the moments the offset changes (epoch seconds), as far as expanded */
-    def transitions() : list<_int64> {
-        copy := new list<_int64>();
+    def transitions() : list<long> {
+        copy := new list<long>();
         foreach(m in moments) { copy.add(m); }
         return copy;
     }

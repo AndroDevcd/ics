@@ -16,7 +16,7 @@ hone install github.com/androdevcd/ics
 import ( ics )
 ```
 
-(`std.time` is imported as usual for `date`, `date_time`, `duration`.) Needs Sharp 0.7.6 or newer.
+(`std.time` is imported as usual for `date`, `date_time`, `duration`.) Needs Sharp 0.8.0 or newer.
 
 ## Use
 

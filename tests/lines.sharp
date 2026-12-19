@@ -9,7 +9,7 @@ import ( std.testing, std.io, ics )
  */
 
 /** "x" repeated `n` times */
-def xs(n: _int64) : string {
+def xs(n: long) : string {
     return io_strings.repeat("x", n);
 }
 
@@ -85,7 +85,7 @@ tests "ics.lines" {
             expect(lines.at(1)).should_be("B:2C");
         }
         test "a byte order mark is skipped" {
-            bom := new string(new _int8[] { 0 - 17, 0 - 69, 0 - 65 }, 0, 3);
+            bom := new string(new char[] { 0 - 17, 0 - 69, 0 - 65 }, 0, 3);
             expect(content_line.unfold(bom + "BEGIN:VCALENDAR\r\n").at(0)).should_be("BEGIN:VCALENDAR");
         }
     }

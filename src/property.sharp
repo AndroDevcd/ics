@@ -104,12 +104,12 @@ class property {
     }
 
     /** an INTEGER property */
-    static def of_whole(name: string, value: _int64) : property {
+    static def of_whole(name: string, value: long) : property {
         return new property(name, new parameters(), io_strings.int_to_string(value));
     }
 
     /** a FLOAT property */
-    static def of_number(name: string, value: decimal) : property {
+    static def of_number(name: string, value: double) : property {
         if(value == time_math.trunc(value)) {
             return new property(name, new parameters(), io_strings.int_to_string(value) + ".0");
         }
@@ -209,19 +209,19 @@ class property {
     /** the value as a TIME of day (`123000`, `123000Z` - the Z is accepted and dropped) */
     def time_of_day() : time_of_day {
         v : string = value();
-        colon : _int64 = io_strings.last_index_of(v, ':');
+        colon : long = io_strings.last_index_of(v, ':');
         if(colon >= 0) {
             v = v.substring(colon + 1, v.size());
         }
-        d : _int8[] = v.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = v.data!!;
+        n : long = sizeof(d);
         if(n == 7 && d[6] == 'Z') {
             n = 6;
         }
         if(n != 6) {
             throw new ics_exception("ics: not a TIME: \"" + value() + "\"");
         }
-        for(i : _int64 = 0; i < 6; i++) {
+        for(i : long = 0; i < 6; i++) {
             if(d[i] < '0' || d[i] > '9') {
                 throw new ics_exception("ics: not a TIME: \"" + value() + "\"");
             }
@@ -260,7 +260,7 @@ class property {
     }
 
     /** the value as a whole number (INTEGER). Throws ics_exception. */
-    def whole() : _int64 {
+    def whole() : long {
         v : string = io_strings.trim(value());
         if(!io_strings.is_int(v)) {
             throw new ics_exception("ics: expected int, got: \"" + value() + "\"");
@@ -269,7 +269,7 @@ class property {
     }
 
     /** the value as a number with a fraction (FLOAT). Throws ics_exception. */
-    def number() : decimal {
+    def number() : double {
         v : string = io_strings.trim(value());
         if(!io_strings.is_number(v)) {
             throw new ics_exception("ics: expected float value, got: \"" + value() + "\"");
@@ -291,12 +291,12 @@ class property {
     }
 
     /** the two numbers of a GEO value: latitude;longitude */
-    def geo() : decimal[] {
+    def geo() : double[] {
         parts : list<string> = io_strings.split(value(), ';');
         if(parts.size() != 2 || !io_strings.is_number(io_strings.trim(parts.at(0))) || !io_strings.is_number(io_strings.trim(parts.at(1)))) {
             throw new ics_exception("ics: expected 'float;float', got: \"" + value() + "\"");
         }
-        return new decimal[] { io_strings.parse_number(io_strings.trim(parts.at(0))), io_strings.parse_number(io_strings.trim(parts.at(1))) };
+        return new double[] { io_strings.parse_number(io_strings.trim(parts.at(0))), io_strings.parse_number(io_strings.trim(parts.at(1))) };
     }
 
     // ------------------------------------------------------------------ text

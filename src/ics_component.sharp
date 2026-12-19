@@ -101,8 +101,8 @@ class ics_component {
 
     /** replaces every property of that name by `p` (or adds it). Returns this component. */
     def put(p: property) : self {
-        index : _int64 = 0 - 1;
-        for(i : _int64 = 0; i < properties.size(); i++) {
+        index : long = 0 - 1;
+        for(i : long = 0; i < properties.size(); i++) {
             if(properties.at(i).name == p.name) {
                 if(index < 0) {
                     index = i;
@@ -137,7 +137,7 @@ class ics_component {
     /** removes every property of that name. Returns this component. */
     def remove(name: string) : self {
         upper : string = io_strings.to_upper(name);
-        for(i : _int64 = 0; i < properties.size(); i++) {
+        for(i : long = 0; i < properties.size(); i++) {
             if(properties.at(i).name == upper) {
                 properties.remove_at(i);
                 i--;
@@ -205,7 +205,7 @@ class ics_component {
             if(wanted == "" || c.name == wanted) {
                 into.add(c);
             }
-            for(i : _int64 = c.children.size() - 1; i >= 0; i--) {
+            for(i : long = c.children.size() - 1; i >= 0; i--) {
                 stack.add(c.children.at(i));
             }
         }
@@ -223,7 +223,7 @@ class ics_component {
         lines : list<string> = content_line.unfold(text);
         stack := new list<ics_component>();
         done := new list<ics_component>();
-        for(i : _int64 = 0; i < lines.size(); i++) {
+        for(i : long = 0; i < lines.size(); i++) {
             line : string = lines.at(i);
             parsed : content_line = new content_line("", new parameters(), "");
             try {
@@ -343,10 +343,10 @@ class ics_component {
         if(name != other.name || properties.size() != other.properties.size() || children.size() != other.children.size()) {
             return false;
         }
-        used := new _int64[other.properties.size()];
+        used := new long[other.properties.size()];
         foreach(p in properties) {
             found : bool = false;
-            for(i : _int64 = 0; i < other.properties.size() && !found; i++) {
+            for(i : long = 0; i < other.properties.size() && !found; i++) {
                 if(used[i] == 0 && p.same_as(other.properties.at(i))) {
                     used[i] = 1;
                     found = true;
@@ -356,10 +356,10 @@ class ics_component {
                 return false;
             }
         }
-        taken := new _int64[other.children.size()];
+        taken := new long[other.children.size()];
         foreach(c in children) {
             found : bool = false;
-            for(i : _int64 = 0; i < other.children.size() && !found; i++) {
+            for(i : long = 0; i < other.children.size() && !found; i++) {
                 if(taken[i] == 0 && c.same_as(other.children.at(i))) {
                     taken[i] = 1;
                     found = true;

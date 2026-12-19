@@ -30,7 +30,7 @@ def bad_duration(text: string) : bool {
 }
 
 /** the DURATION text of `days` days and `seconds` seconds (python's timedelta(days, seconds)) */
-def dur(days: _int64, seconds: _int64) : string {
+def dur(days: long, seconds: long) : string {
     return durations.to_ical(duration.of_seconds(days * 86400 + seconds));
 }
 

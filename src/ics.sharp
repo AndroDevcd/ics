@@ -178,7 +178,7 @@ def attendee(address: string) : scheduled { return ics.current_scheduled().atten
 /** an ATTENDEE with a name and a role */
 def attendee(address: string, name: string, role: string) : scheduled { return ics.current_scheduled().attendee(address, name, role); }
 /** PRIORITY */
-def priority(value: _int64) : scheduled { return ics.current_scheduled().priority(value); }
+def priority(value: long) : scheduled { return ics.current_scheduled().priority(value); }
 
 /** DTSTART */
 def starts(at: ics_time) : ics_component {
@@ -270,16 +270,16 @@ saturday : day_of_week = day_of_week.saturday;
 sunday : day_of_week = day_of_week.sunday;
 
 /** `n` minutes, for lasts(..) */
-def minutes(n: _int64) : duration { return duration.of_minutes(n); }
+def minutes(n: long) : duration { return duration.of_minutes(n); }
 /** `n` hours */
-def hours(n: _int64) : duration { return duration.of_hours(n); }
+def hours(n: long) : duration { return duration.of_hours(n); }
 /** `n` days of 24 hours */
-def days(n: _int64) : duration { return duration.of_days(n); }
+def days(n: long) : duration { return duration.of_days(n); }
 /** `n` weeks */
-def weeks(n: _int64) : duration { return duration.of_days(7 * n); }
+def weeks(n: long) : duration { return duration.of_days(7 * n); }
 /** `n` minutes before the start, for alarm(..) */
-def minutes_before(n: _int64) : duration { return duration.of_minutes(n); }
+def minutes_before(n: long) : duration { return duration.of_minutes(n); }
 /** `n` hours before the start */
-def hours_before(n: _int64) : duration { return duration.of_hours(n); }
+def hours_before(n: long) : duration { return duration.of_hours(n); }
 /** `n` days before the start */
-def days_before(n: _int64) : duration { return duration.of_days(n); }
+def days_before(n: long) : duration { return duration.of_days(n); }

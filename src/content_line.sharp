@@ -43,20 +43,20 @@ class content_line {
      * when empty lines come between), empty lines are dropped. Line breaks are CRLF or a lone LF.
      */
     static def unfold(text: string) : list<string> {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         lines := new list<string>();
         buf := new char_buffer(128);
-        i : _int64 = 0;
+        i : long = 0;
         // a BOM in front is skipped
         if(n >= 3 && (d[0] & 255) == 0xEF && (d[1] & 255) == 0xBB && (d[2] & 255) == 0xBF) {
             i = 3;
         }
         while(i < n) {
-            c : _int64 = d[i];
+            c : long = d[i];
             if(c == '\r' || c == '\n') {
                 // the run of line breaks, then: a space or tab continues, anything else ends the line
-                j : _int64 = i;
+                j : long = i;
                 while(j < n && (d[j] == '\r' || d[j] == '\n')) {
                     j++;
                 }
@@ -81,8 +81,8 @@ class content_line {
     }
 
     /** how many bytes the UTF-8 character that starts with `lead` has */
-    private static def char_size(lead: _int64) : _int64 {
-        b : _int64 = lead & 255;
+    private static def char_size(lead: long) : long {
+        b : long = lead & 255;
         if(b >= 0xF0) { return 4; }
         if(b >= 0xE0) { return 3; }
         if(b >= 0xC0) { return 2; }
@@ -99,10 +99,10 @@ class content_line {
      * A UTF-8 character is never split; a `\` or `^` is not left at the end of a part, so an escape stays whole.
      * Throws ics_exception when the line has a line break in it.
      */
-    static def fold(line: string, limit: _int64) : string {
-        d : _int8[] = line.data!!;
-        n : _int64 = sizeof(d);
-        for(i : _int64 = 0; i < n; i++) {
+    static def fold(line: string, limit: long) : string {
+        d : char[] = line.data!!;
+        n : long = sizeof(d);
+        for(i : long = 0; i < n; i++) {
             if(d[i] == '\n') {
                 throw new ics_exception("ics: a content line cannot contain a line break: \"" + line + "\"");
             }
@@ -111,14 +111,14 @@ class content_line {
             return line;
         }
         buf := new char_buffer(n + 16);
-        count : _int64 = 0;           // bytes on the current physical line
-        part_start : _int64 = 0;      // where the current part began in `d`
-        i : _int64 = 0;
+        count : long = 0;           // bytes on the current physical line
+        part_start : long = 0;      // where the current part began in `d`
+        i : long = 0;
         while(i < n) {
-            size : _int64 = char_size(d[i]);
+            size : long = char_size(d[i]);
             if(count > 0 && count + size >= limit) {
                 // keep an escaping \ or ^ with what follows it
-                cut : _int64 = i;
+                cut : long = i;
                 if(i - part_start > 1 && (d[i - 1] == 92 || d[i - 1] == '^')) {
                     cut = i - 1;
                 }
@@ -138,11 +138,11 @@ class content_line {
 
     /** the name as a token: letters, digits, `-`, `_` and `.` only. Throws ics_exception. */
     static def check_token(name: string) {
-        d : _int8[] = name.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = name.data!!;
+        n : long = sizeof(d);
         ok : bool = n > 0;
-        for(i : _int64 = 0; i < n && ok; i++) {
-            c : _int64 = d[i];
+        for(i : long = 0; i < n && ok; i++) {
+            c : long = d[i];
             if(!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
                 ok = false;
             }
@@ -156,9 +156,9 @@ class content_line {
      * true when the quote at `at` closes its quoted section: nothing but blanks, or `; : ,`, or the end follows it
      * (then a backslash before it was a plain backslash); otherwise it is an escaped quote inside the value
      */
-    private static def closes_quotes(d: _int8[], at: _int64) : bool {
-        for(j : _int64 = at + 1; j < sizeof(d); j++) {
-            c : _int64 = d[j];
+    private static def closes_quotes(d: char[], at: long) : bool {
+        for(j : long = at + 1; j < sizeof(d); j++) {
+            c : long = d[j];
             if(c == ' ' || c == '\t') {
                 continue;
             }
@@ -172,14 +172,14 @@ class content_line {
      * for a line without a name, with an empty parameter section (`k;:v`) or with a bad parameter.
      */
     static def parse(line: string) : content_line {
-        d : _int8[] = line.data!!;
-        n : _int64 = sizeof(d);
-        name_end : _int64 = 0 - 1;
-        colon : _int64 = 0 - 1;
+        d : char[] = line.data!!;
+        n : long = sizeof(d);
+        name_end : long = 0 - 1;
+        colon : long = 0 - 1;
         in_quotes : bool = false;
         escaped : bool = false;
-        for(i : _int64 = 0; i < n && colon < 0; i++) {
-            c : _int64 = d[i];
+        for(i : long = 0; i < n && colon < 0; i++) {
+            c : long = d[i];
             if(escaped) {
                 escaped = false;
                 if(c == '"' && in_quotes && closes_quotes(d, i)) {
@@ -230,9 +230,9 @@ class content_line {
 
     /** a name without the blanks careless writers put in it ("REFRESH - INTERVAL") */
     private static def remove_blanks(name: string) : string {
-        d : _int8[] = name.data!!;
+        d : char[] = name.data!!;
         buf := new char_buffer(sizeof(d));
-        for(i : _int64 = 0; i < sizeof(d); i++) {
+        for(i : long = 0; i < sizeof(d); i++) {
             if(d[i] != ' ' && d[i] != '\t') {
                 buf.append_char(d[i]);
             }
@@ -242,17 +242,17 @@ class content_line {
 
     /** blanks around `;` and `=` outside quotes are dropped, as are blanks at both ends */
     private static def trim_around_delimiters(text: string) : string {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         buf := new char_buffer(n);
-        pending : _int64 = 0;         // blanks not yet written
+        pending : long = 0;         // blanks not yet written
         in_quotes : bool = false;
         escaped : bool = false;
         last_delimiter : bool = false;
-        for(i : _int64 = 0; i < n; i++) {
-            c : _int64 = d[i];
+        for(i : long = 0; i < n; i++) {
+            c : long = d[i];
             if(escaped) {
-                for(k : _int64 = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
+                for(k : long = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
                 pending = 0;
                 buf.append_char(c);
                 escaped = false;
@@ -260,7 +260,7 @@ class content_line {
                 continue;
             }
             if(c == 92) {
-                for(k : _int64 = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
+                for(k : long = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
                 pending = 0;
                 buf.append_char(c);
                 escaped = true;
@@ -269,7 +269,7 @@ class content_line {
             }
             if(c == '"') {
                 in_quotes = !in_quotes;
-                for(k : _int64 = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
+                for(k : long = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
                 pending = 0;
                 buf.append_char(c);
                 last_delimiter = false;
@@ -288,7 +288,7 @@ class content_line {
                 last_delimiter = true;
                 continue;
             }
-            for(k : _int64 = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
+            for(k : long = 0; k < pending && !last_delimiter; k++) { buf.append_char(' '); }
             pending = 0;
             buf.append_char(c);
             last_delimiter = false;
@@ -313,12 +313,12 @@ class content_line {
     // ------------------------------------------------------------------ splitting at delimiters
 
     /** the index of the first `ch` outside double quotes (a `\` protects the next character), or -1 */
-    static def index_outside_quotes(text: string, ch: _int64) : _int64 {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+    static def index_outside_quotes(text: string, ch: long) : long {
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         in_quotes : bool = false;
-        for(i : _int64 = 0; i < n; i++) {
-            c : _int64 = d[i];
+        for(i : long = 0; i < n; i++) {
+            c : long = d[i];
             if(c == 92 && i + 1 < n) {
                 if(in_quotes && d[i + 1] == '"' && closes_quotes(d, i + 1)) {
                     in_quotes = false;
@@ -336,17 +336,17 @@ class content_line {
     }
 
     /** `text` split at every `sep` outside double quotes (an escaped one does not count); the quotes stay in the parts */
-    static def split_quoted(text: string, sep: _int64) : list<string> {
+    static def split_quoted(text: string, sep: long) : list<string> {
         result := new list<string>();
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         if(n == 0) {
             return result;
         }
-        start : _int64 = 0;
+        start : long = 0;
         in_quotes : bool = false;
-        for(i : _int64 = 0; i < n; i++) {
-            c : _int64 = d[i];
+        for(i : long = 0; i < n; i++) {
+            c : long = d[i];
             if(c == 92 && i + 1 < n) {
                 if(in_quotes && d[i + 1] == '"' && closes_quotes(d, i + 1)) {
                     in_quotes = false;
@@ -366,12 +366,12 @@ class content_line {
     }
 
     /** `text` split at every `sep` that is not escaped with a backslash; the parts keep their escapes */
-    static def split_unescaped(text: string, sep: _int64) : list<string> {
+    static def split_unescaped(text: string, sep: long) : list<string> {
         result := new list<string>();
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
-        start : _int64 = 0;
-        for(i : _int64 = 0; i < n; i++) {
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
+        start : long = 0;
+        for(i : long = 0; i < n; i++) {
             if(d[i] == 92 && i + 1 < n) {
                 i++;
                 continue;
@@ -387,10 +387,10 @@ class content_line {
 
     /** `\,` `\:` `\;` `\\` in a parameter value become the plain character */
     static def unescape_delimiters(text: string) : string {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         buf := new char_buffer(n);
-        for(i : _int64 = 0; i < n; i++) {
+        for(i : long = 0; i < n; i++) {
             if(d[i] == 92 && i + 1 < n && (d[i + 1] == ',' || d[i + 1] == ':' || d[i + 1] == ';' || d[i + 1] == 92)) {
                 buf.append_char(d[i + 1]);
                 i++;
@@ -408,11 +408,11 @@ class content_line {
      * (CRLF, CR or LF) becomes `\n`. The two letters `\N` already in the text are taken as a line break first.
      */
     static def escape(text: string) : string {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         buf := new char_buffer(n + 8);
-        for(i : _int64 = 0; i < n; i++) {
-            c : _int64 = d[i];
+        for(i : long = 0; i < n; i++) {
+            c : long = d[i];
             if(c == 92) {
                 if(i + 1 < n && d[i + 1] == 'N') {
                     buf.append("\\n");
@@ -438,13 +438,13 @@ class content_line {
 
     /** the TEXT escapes undone: `\\` `\,` `\;` `\:` become the character, `\n` and `\N` a line break; any other `\x` stays */
     static def unescape(text: string) : string {
-        d : _int8[] = text.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = text.data!!;
+        n : long = sizeof(d);
         buf := new char_buffer(n);
-        for(i : _int64 = 0; i < n; i++) {
-            c : _int64 = d[i];
+        for(i : long = 0; i < n; i++) {
+            c : long = d[i];
             if(c == 92 && i + 1 < n) {
-                next : _int64 = d[i + 1];
+                next : long = d[i + 1];
                 if(next == 'n' || next == 'N') {
                     buf.append_char('\n');
                     i++;

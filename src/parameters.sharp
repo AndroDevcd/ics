@@ -34,7 +34,7 @@ class parameters {
     // ------------------------------------------------------------------ reading and changing
 
     /** how many parameters there are */
-    def size() : _int64 { return names.size(); }
+    def size() : long { return names.size(); }
 
     /** true when there are none */
     def is_empty() : bool { return names.size() == 0; }
@@ -46,9 +46,9 @@ class parameters {
         return copy;
     }
 
-    private def index_of(name: string) : _int64 {
+    private def index_of(name: string) : long {
         upper : string = io_strings.to_upper(name);
-        for(i : _int64 = 0; i < names.size(); i++) {
+        for(i : long = 0; i < names.size(); i++) {
             if(names.at(i) == upper) {
                 return i;
             }
@@ -63,7 +63,7 @@ class parameters {
 
     /** the first value of the parameter, or null when it is not there */
     def value(name: string) : string? {
-        i : _int64 = index_of(name);
+        i : long = index_of(name);
         if(i < 0) {
             return null;
         }
@@ -77,7 +77,7 @@ class parameters {
     /** all values of the parameter (a new list; empty when it is not there) */
     def values_of(name: string) : list<string> {
         result := new list<string>();
-        i : _int64 = index_of(name);
+        i : long = index_of(name);
         if(i >= 0) {
             foreach(v in values.at(i)) { result.add(v); }
         }
@@ -96,7 +96,7 @@ class parameters {
         upper : string = io_strings.to_upper(name);
         copy := new list<string>();
         foreach(v in all) { copy.add(v); }
-        i : _int64 = index_of(upper);
+        i : long = index_of(upper);
         if(i >= 0) {
             values.put(i, copy);
         } else {
@@ -108,7 +108,7 @@ class parameters {
 
     /** removes the parameter when it is there. Returns these parameters. */
     def remove(name: string) : self {
-        i : _int64 = index_of(name);
+        i : long = index_of(name);
         if(i >= 0) {
             names.remove_at(i);
             values.remove_at(i);
@@ -119,7 +119,7 @@ class parameters {
     /** a copy */
     def copy() : parameters {
         made := new parameters();
-        for(i : _int64 = 0; i < names.size(); i++) {
+        for(i : long = 0; i < names.size(); i++) {
             made.put_all(names.at(i), values.at(i));
         }
         return made;
@@ -130,8 +130,8 @@ class parameters {
         if(names.size() != other.names.size()) {
             return false;
         }
-        for(i : _int64 = 0; i < names.size(); i++) {
-            j : _int64 = other.index_of(names.at(i));
+        for(i : long = 0; i < names.size(); i++) {
+            j : long = other.index_of(names.at(i));
             if(j < 0) {
                 return false;
             }
@@ -140,7 +140,7 @@ class parameters {
             if(a.size() != b.size()) {
                 return false;
             }
-            for(k : _int64 = 0; k < a.size(); k++) {
+            for(k : long = 0; k < a.size(); k++) {
                 if(a.at(k) != b.at(k)) {
                     return false;
                 }
@@ -161,7 +161,7 @@ class parameters {
             return result;
         }
         foreach(param in content_line.split_quoted(text, ';')) {
-            eq : _int64 = content_line.index_outside_quotes(param, '=');
+            eq : long = content_line.index_outside_quotes(param, '=');
             if(eq < 0) {
                 throw new ics_exception("ics: \"" + param + "\" is not a parameter: it has no '='");
             }
@@ -182,8 +182,8 @@ class parameters {
 
     /** one value as written: quoted or not, with the RFC 2445 and RFC 6868 escapes undone */
     private static def parse_value(v: string) : string {
-        d : _int8[] = v.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = v.data!!;
+        n : long = sizeof(d);
         if(n >= 2 && d[0] == '"' && d[n - 1] == '"') {
             inner : string = v.substring(1, n - 1);
             check_safe(io_strings.replace_text(inner, "\\\"", ""), true, v);
@@ -195,10 +195,10 @@ class parameters {
 
     /** `\"` becomes `"` and `\\` becomes `\`; a lone backslash stays */
     private static def unquote_escapes(v: string) : string {
-        d : _int8[] = v.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = v.data!!;
+        n : long = sizeof(d);
         buf := new char_buffer(n);
-        for(i : _int64 = 0; i < n; i++) {
+        for(i : long = 0; i < n; i++) {
             if(d[i] == 92 && i + 1 < n && (d[i + 1] == '"' || d[i + 1] == 92)) {
                 buf.append_char(d[i + 1]);
                 i++;
@@ -211,9 +211,9 @@ class parameters {
 
     /** a value may not have control characters; an unquoted one may not have `" , : ;` either */
     private static def check_safe(v: string, quoted: bool, shown: string) {
-        d : _int8[] = v.data!!;
-        for(i : _int64 = 0; i < sizeof(d); i++) {
-            c : _int64 = d[i];
+        d : char[] = v.data!!;
+        for(i : long = 0; i < sizeof(d); i++) {
+            c : long = d[i];
             bad : bool = (c >= 0 && c <= 8) || (c >= 10 && c <= 31) || c == 127 || c == '"';
             if(!quoted && (c == ',' || c == ':' || c == ';')) {
                 bad = true;
@@ -226,12 +226,12 @@ class parameters {
 
     /** RFC 6868: `^^` is `^`, `^n` is a line end, `^'` is a double quote; any other `^` stays */
     static def unescape_6868(v: string) : string {
-        d : _int8[] = v.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = v.data!!;
+        n : long = sizeof(d);
         buf := new char_buffer(n);
-        for(i : _int64 = 0; i < n; i++) {
+        for(i : long = 0; i < n; i++) {
             if(d[i] == '^' && i + 1 < n) {
-                next : _int64 = d[i + 1];
+                next : long = d[i + 1];
                 if(next == '^') { buf.append_char('^'); i++; continue; }
                 if(next == 'n') { buf.append_char('\n'); i++; continue; }
                 if(next == 39) { buf.append_char('"'); i++; continue; }
@@ -243,11 +243,11 @@ class parameters {
 
     /** RFC 6868: `^` becomes `^^`, a line end `^n`, a double quote `^'` */
     static def escape_6868(v: string) : string {
-        d : _int8[] = v.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = v.data!!;
+        n : long = sizeof(d);
         buf := new char_buffer(n + 8);
-        for(i : _int64 = 0; i < n; i++) {
-            c : _int64 = d[i];
+        for(i : long = 0; i < n; i++) {
+            c : long = d[i];
             if(c == '^') {
                 buf.append("^^");
             } else if(c == '\r') {
@@ -266,11 +266,11 @@ class parameters {
 
     /** a value in quotes when it needs them (`, ; :`, an apostrophe, a trailing backslash) or when `always` */
     static def quote(v: string, always: bool) : string {
-        d : _int8[] = v.data!!;
-        n : _int64 = sizeof(d);
+        d : char[] = v.data!!;
+        n : long = sizeof(d);
         needs : bool = always || (n > 0 && d[n - 1] == 92);
-        for(i : _int64 = 0; i < n && !needs; i++) {
-            c : _int64 = d[i];
+        for(i : long = 0; i < n && !needs; i++) {
+            c : long = d[i];
             if(c == ',' || c == ';' || c == ':') {
                 needs = true;
             }
@@ -315,7 +315,7 @@ class parameters {
             }
             first = false;
             buf.append(name).append_char('=');
-            for(i : _int64 = 0; i < vals.size(); i++) {
+            for(i : long = 0; i < vals.size(); i++) {
                 if(i > 0) {
                     buf.append_char(',');
                 }

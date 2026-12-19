@@ -19,7 +19,7 @@ class rrule_case {
     /** "dates" with `dates`, "error", or "count" with `count` */
     expectation : string = "";
     dates : list<string> = new list<string>();
-    count : _int64 = 0;
+    count : long = 0;
 
     /** the lines as one recurrence text */
     def text() : string {
@@ -67,7 +67,7 @@ def rrule_cases() : list<rrule_case> {
 }
 
 /** the occurrences of a case's text as "YYYYMMDDTHHMMSS,..." (at most `limit`) */
-def expand(text: string, limit: _int64) : string {
+def expand(text: string, limit: long) : string {
     found : list<ics_time> = recurrence_set.parse(text).first(limit);
     parts := new list<string>();
     foreach(at in found) {
@@ -104,7 +104,7 @@ def run_case(c: rrule_case) : string {
     }
     try {
         if(c.expectation == "count") {
-            found : _int64 = recurrence_set.parse(c.text()).count();
+            found : long = recurrence_set.parse(c.text()).count();
             if(found != c.count) {
                 return c.name + ": expected " + c.count + " occurrences, got " + found;
             }
@@ -122,7 +122,7 @@ def run_case(c: rrule_case) : string {
 }
 
 /** the RFC's recurring event: DTSTART;TZID=America/New_York plus the rule, the first `limit` occurrences */
-def rfc(dtstart: string, rule: string, limit: _int64) : string {
+def rfc(dtstart: string, rule: string, limit: long) : string {
     e := new event();
     e.starts(ics_time.of_zone(ics_time.parse(dtstart).date_time(), "America/New_York"));
     e.repeats(recurrence.parse(rule));
@@ -332,13 +332,13 @@ tests "ics.recurrence" {
         }
         test "a rule built with the setters" {
             r := recurrence.of(frequency.daily).times(10);
-            r.by_second(new _int64[] { 0, 15, 30, 45 });
+            r.by_second(new long[] { 0, 15, 30, 45 });
             expect(r.to_string()!!).should_be("FREQ=DAILY;COUNT=10;BYSECOND=0,15,30,45");
             expect(recurrence.of(frequency.daily).until(date_time.of(2005, 1, 1, 12, 0)).to_string()!!).should_be("FREQ=DAILY;UNTIL=20050101T120000");
             expect(recurrence.of(frequency.monthly).on(day_of_week.friday, 0 - 1).times(6).to_string()!!).should_be("FREQ=MONTHLY;COUNT=6;BYDAY=-1FR");
             expect(recurrence.of(frequency.weekly).on(day_of_week.monday, day_of_week.wednesday, day_of_week.friday).until(date.of(2026, 6, 30)).to_string()!!)
                 .should_be("FREQ=WEEKLY;UNTIL=20260630;BYDAY=MO,WE,FR");
-            expect(recurrence.of(frequency.yearly).every(2).by_month(new _int64[] { 1, 3 }).week_starts(day_of_week.sunday).to_string()!!)
+            expect(recurrence.of(frequency.yearly).every(2).by_month(new long[] { 1, 3 }).week_starts(day_of_week.sunday).to_string()!!)
                 .should_be("FREQ=YEARLY;INTERVAL=2;BYMONTH=1,3;WKST=SU");
         }
         test "COUNT and WKST are read as icalendar's accessors read them" {
